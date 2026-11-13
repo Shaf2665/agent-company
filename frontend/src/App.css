@@ -1,34 +1,41 @@
-.App-logo {
-    height: 40vmin;
-    pointer-events: none;
+@import url("https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap");
+
+.App { min-height: 100vh; background: #0B0F17; }
+
+body {
+  font-family: "IBM Plex Sans", sans-serif;
+  background: #0B0F17;
 }
 
-@media (prefers-reduced-motion: no-preference) {
-    .App-logo {
-        animation: App-logo-spin infinite 20s linear;
-    }
+.font-heading { font-family: "Outfit", sans-serif; }
+.font-mono, code, pre { font-family: "JetBrains Mono", monospace; }
+
+::selection { background: rgba(59, 130, 246, 0.35); color: #fff; }
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.08); border-radius: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+
+.grid-bg {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.05) 1px, transparent 1px);
+  background-size: 22px 22px;
 }
 
-.App-header {
-    background-color: #0f0f10;
-    min-height: 100vh;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    font-size: calc(10px + 2vmin);
-    color: white;
-}
+@keyframes fadeUp { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.fade-up { animation: fadeUp 0.35s ease-out both; }
+.stagger > * { animation: fadeUp 0.4s ease-out both; }
+.stagger > *:nth-child(2) { animation-delay: 0.04s; }
+.stagger > *:nth-child(3) { animation-delay: 0.08s; }
+.stagger > *:nth-child(4) { animation-delay: 0.12s; }
+.stagger > *:nth-child(5) { animation-delay: 0.16s; }
+.stagger > *:nth-child(6) { animation-delay: 0.2s; }
 
-.App-link {
-    color: #61dafb;
-}
+.lift { transition: transform 0.2s ease, border-color 0.2s ease, background-color 0.2s ease; }
+.lift:hover { transform: translateY(-2px); border-color: rgba(255, 255, 255, 0.14); }
 
-@keyframes App-logo-spin {
-    from {
-        transform: rotate(0deg);
-    }
-    to {
-        transform: rotate(360deg);
-    }
+.prose-out { white-space: pre-wrap; word-break: break-word; line-height: 1.6; }
+
+@media (prefers-reduced-motion: reduce) {
+  .fade-up, .stagger > * { animation: none; }
+  .lift { transition: none; }
 }

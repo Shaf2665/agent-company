@@ -1,116 +1,734 @@
 import asyncio
-from contextlib import suppress
-from fastapi import FastAPI, APIRouter, Query
-from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-from pymongo import ASCENDING, DESCENDING, IndexModel
+import json
+import re
 import os
 import logging
+import secrets as pysecrets
+from contextlib import suppress
+from datetime import timedelta
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
-import uuid
-from datetime import datetime, timezone
+from typing import List, Optional
 
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, APIRouter, HTTPException, Query
+from fastapi.responses import StreamingResponse, PlainTextResponse
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel
+from pymongo import ASCENDING, DESCENDING, IndexModel
+from starlette.middleware.cors import CORSMiddleware
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+import engine  # noqa: E402
+from engine import iso, uid, now, parse, activity, post_message, project_channel  # noqa: E402
+from catalog import MODELS, VENDORS, ROLES, SDLC, ADLC, CLI_DEFAULT_MODELS, stages_for  # noqa: E402
+from emergentintegrations.llm.chat import UserMessage, TextDelta, StreamDone  # noqa: E402
 
-# One entry per collection: every field a route filters, sorts or dedupes on. Add the index in the same edit as the query.
-INDEXES: dict[str, list[IndexModel]] = {
-    "status_checks": [
-        IndexModel([("id", ASCENDING)], name="id", unique=True),
-        IndexModel([("timestamp", DESCENDING)], name="timestamp_desc"),
-    ],
+client = AsyncIOMotorClient(os.environ['MONGO_URL'])
+db = client[os.environ['DB_NAME']]
+engine.init(db)
+
+INDEXES = {
+    "agents": [IndexModel([("id", ASCENDING)], name="id", unique=True)],
+    "projects": [IndexModel([("id", ASCENDING)], name="id", unique=True)],
+    "tasks": [IndexModel([("id", ASCENDING)], name="id", unique=True),
+              IndexModel([("project_id", ASCENDING), ("status", ASCENDING)], name="proj_status"),
+              IndexModel([("assignee_id", ASCENDING)], name="assignee")],
+    "channels": [IndexModel([("id", ASCENDING)], name="id", unique=True)],
+    "messages": [IndexModel([("channel_id", ASCENDING), ("created_at", DESCENDING)], name="ch_time")],
+    "approvals": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("status", ASCENDING)], name="status")],
+    "activity": [IndexModel([("created_at", DESCENDING)], name="time")],
+    "usage_events": [IndexModel([("agent_id", ASCENDING), ("day", ASCENDING)], name="agent_day")],
+    "connectors": [IndexModel([("token", ASCENDING)], name="token", unique=True)],
+    "connector_jobs": [IndexModel([("connector_id", ASCENDING), ("status", ASCENDING)], name="conn_status")],
 }
 
 
-async def ensure_indexes() -> None:
-    for collection, models in INDEXES.items():
-        for model in models:  # one at a time so a bad spec skips only itself
+async def ensure_indexes():
+    for col, models in INDEXES.items():
+        for m in models:
             try:
-                await db[collection].create_indexes([model])
-            except Exception as exc:  # never block boot on an index; the log line names what to fix
-                logging.getLogger(__name__).error("ensure_indexes(%s.%s): %s", collection, model.document["name"], exc)
+                await db[col].create_indexes([m])
+            except Exception as exc:
+                logging.getLogger(__name__).error("index %s: %s", col, exc)
 
-# Create the main app without a prefix
+
 app = FastAPI()
+api = APIRouter(prefix="/api")
+P = {"_id": 0}
 
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+
+# ---------- models ----------
+class AgentIn(BaseModel):
+    name: str
+    vendor: str
+    role: str
+    plan: str
+    model: Optional[str] = None
+    runtime: str = "builtin"
+    connector_id: Optional[str] = None
+    quota_limit: Optional[int] = None
+    window_hours: Optional[int] = None
 
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+class AgentPatch(BaseModel):
+    name: Optional[str] = None
+    role: Optional[str] = None
+    plan: Optional[str] = None
+    model: Optional[str] = None
+    runtime: Optional[str] = None
+    connector_id: Optional[str] = None
+    quota_limit: Optional[int] = None
+    window_hours: Optional[int] = None
+    enabled: Optional[bool] = None
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
+class ProjectIn(BaseModel):
+    name: str
+    description: str
+    lifecycle: str = "sdlc"
+    repo_url: Optional[str] = ""
+    autopilot: bool = True
+
+
+class ProjectPatch(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    repo_url: Optional[str] = None
+    autopilot: Optional[bool] = None
+
+
+class TaskIn(BaseModel):
+    project_id: str
+    title: str
+    description: str = ""
+    role: str = "developer"
+    priority: int = 2
+
+
+class TaskPatch(BaseModel):
+    status: Optional[str] = None
+    assignee_id: Optional[str] = None
+    priority: Optional[int] = None
+    note: Optional[str] = None
+
+
+class OnboardIn(BaseModel):
+    company_name: str
+    agents: List[AgentIn]
+    project: Optional[ProjectIn] = None
+
+
+class SendIn(BaseModel):
+    text: str
+
+
+class ChannelIn(BaseModel):
+    name: str
+
+
+class DecideIn(BaseModel):
+    decision: str
+    note: str = ""
+
+
+class ConnectorIn(BaseModel):
+    name: str
+
+
+class HeartbeatIn(BaseModel):
+    token: str
+    machine: str = ""
+    clis: list = []
+
+
+class PollIn(BaseModel):
+    token: str
+
+
+class ResultIn(BaseModel):
+    token: str
+    job_id: str
+    output: str
+    ok: bool = True
+    limit_hit: bool = False
+
+
+# ---------- meta & workspace ----------
+@api.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"message": "AgentOS API"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks(limit: int = Query(20, ge=1, le=100)):
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).sort("timestamp", -1).limit(limit).to_list(limit)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
+@api.get("/meta")
+async def meta():
+    return {"models": MODELS, "vendors": VENDORS, "roles": ROLES, "sdlc": SDLC, "adlc": ADLC}
 
-# Include the router in the main app
-app.include_router(api_router)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+@api.get("/workspace")
+async def workspace():
+    ws = await db.workspace.find_one({"id": "main"}, P)
+    return ws or {"id": "main", "onboarded": False}
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+
+class ResetIn(BaseModel):
+    confirm: str
+
+
+@api.post("/workspace/reset")
+async def reset_workspace(body: ResetIn):
+    if body.confirm != "RESET":
+        raise HTTPException(400, "Type RESET to confirm")
+    for c in ["workspace", "agents", "projects", "tasks", "channels", "messages", "approvals", "activity",
+              "usage_events", "connectors", "connector_jobs"]:
+        await db[c].delete_many({})
+    engine.running.clear()
+    return {"ok": True}
+
+
+async def make_agent(a: AgentIn):
+    v = VENDORS.get(a.vendor)
+    if not v or a.role not in ROLES:
+        raise HTTPException(400, "Unknown vendor or role")
+    plan = v["plans"].get(a.plan) or list(v["plans"].values())[0]
+    doc = {"id": uid(), "name": a.name, "vendor": a.vendor, "role": a.role, "plan": a.plan,
+           "model": a.model or v["models"][0], "runtime": a.runtime, "connector_id": a.connector_id,
+           "quota_limit": a.quota_limit or plan[0], "window_hours": a.window_hours or plan[1], "quota_used": 0,
+           "reset_at": iso(now() + timedelta(hours=a.window_hours or plan[1])), "status": "idle", "enabled": True,
+           "current_task_id": None, "stats": {"tasks_done": 0, "reviews": 0, "approved": 0, "rework": 0, "tokens": 0, "score": 80},
+           "created_at": iso()}
+    await db.agents.insert_one(doc)
+    await db.channels.insert_one({"id": uid(), "name": a.name, "kind": "dm", "agent_id": doc["id"], "created_at": iso()})
+    doc.pop("_id", None)
+    return doc
+
+
+async def make_project(p: ProjectIn):
+    doc = {"id": uid(), "name": p.name, "description": p.description, "lifecycle": p.lifecycle, "repo_url": p.repo_url or "",
+           "autopilot": p.autopilot, "status": "active", "stage_index": 0, "docs": [], "planning": True, "created_at": iso()}
+    await db.projects.insert_one(doc)
+    slug = re.sub(r"[^a-z0-9]+", "-", p.name.lower()).strip("-")[:30] or "project"
+    await db.channels.insert_one({"id": uid(), "name": slug, "kind": "project", "project_id": doc["id"], "created_at": iso()})
+    await activity("project", f"Project \"{p.name}\" created ({p.lifecycle.upper()})", None, doc["id"])
+    asyncio.create_task(engine.start_stage(doc["id"], 0))
+    doc.pop("_id", None)
+    return doc
+
+
+@api.post("/onboarding")
+async def onboarding(body: OnboardIn):
+    await db.workspace.update_one({"id": "main"}, {"$set": {"id": "main", "company_name": body.company_name, "onboarded": True,
+                                                           "created_at": iso()}}, upsert=True)
+    if not await db.channels.find_one({"name": "general", "kind": "channel"}):
+        await db.channels.insert_one({"id": uid(), "name": "general", "kind": "channel", "created_at": iso()})
+    for a in body.agents:
+        await make_agent(a)
+    project = await make_project(body.project) if body.project else None
+    await activity("workspace", f"{body.company_name} is open for business with {len(body.agents)} AI employees")
+    return {"ok": True, "project": project}
+
+
+def recommendations(agents, tasks, approvals, projects):
+    recs = []
+    if approvals:
+        recs.append({"kind": "approval", "text": f"{len(approvals)} decision(s) waiting for you", "link": "/approvals"})
+    roles = {a["role"] for a in agents}
+    for r in ["pm", "developer", "reviewer"]:
+        if r not in roles:
+            recs.append({"kind": "team", "text": f"Hire a {ROLES[r]['label']} — some work needs this role", "link": "/agents"})
+    cool = [a for a in agents if a["status"] == "cooldown"]
+    if cool and len(cool) == len(agents):
+        recs.append({"kind": "quota", "text": "All agents are cooling down. Work resumes automatically at the next reset", "link": "/usage"})
+    for a in agents:
+        if a["status"] != "cooldown" and a["quota_used"] / max(1, a["quota_limit"]) > 0.8:
+            recs.append({"kind": "quota", "text": f"{a['name']} has used over 80% of its quota", "link": "/usage"})
+    for p in projects:
+        if not p.get("autopilot") and p["status"] == "active":
+            recs.append({"kind": "autopilot", "text": f"Autopilot is paused on \"{p['name']}\"", "link": f"/projects/{p['id']}"})
+    blocked = [t for t in tasks if t["status"] == "blocked"]
+    if blocked:
+        recs.append({"kind": "blocked", "text": f"{len(blocked)} task(s) blocked on your input", "link": "/approvals"})
+    if not projects:
+        recs.append({"kind": "project", "text": "Start your first project — the team will plan it for you", "link": "/projects"})
+    return recs[:6]
+
+
+@api.get("/overview")
+async def overview():
+    agents = await db.agents.find({}, P).to_list(200)
+    tasks = await db.tasks.find({}, {"_id": 0, "status": 1, "project_id": 1, "id": 1}).to_list(5000)
+    approvals = await db.approvals.find({"status": "pending"}, P).to_list(100)
+    projects = await db.projects.find({}, {"_id": 0, "docs": 0}).to_list(100)
+    by_status = {}
+    for t in tasks:
+        by_status[t["status"]] = by_status.get(t["status"], 0) + 1
+    today = now().strftime("%Y-%m-%d")
+    tok = await db.usage_events.aggregate([{"$match": {"day": today}}, {"$group": {"_id": None, "t": {"$sum": "$tokens"}}}]).to_list(1)
+    for p in projects:
+        pt = [t for t in tasks if t["project_id"] == p["id"]]
+        p["task_total"], p["task_done"] = len(pt), len([t for t in pt if t["status"] == "done"])
+        p["stage_name"] = stages_for(p)[p["stage_index"]]["name"]
+        p["stage_count"] = len(stages_for(p))
+    return {"agents": agents, "tasks_by_status": by_status, "approvals": approvals, "projects": projects,
+            "tokens_today": tok[0]["t"] if tok else 0, "running": len(engine.running),
+            "recommendations": recommendations(agents, tasks, approvals, projects)}
+
+
+# ---------- agents ----------
+@api.get("/agents")
+async def list_agents():
+    return await db.agents.find({}, P).sort("created_at", 1).to_list(200)
+
+
+@api.post("/agents")
+async def create_agent(a: AgentIn):
+    doc = await make_agent(a)
+    await activity("hire", f"Hired {a.name} as {ROLES[a.role]['label']} ({VENDORS[a.vendor]['label']} {a.plan})", doc["id"])
+    return doc
+
+
+@api.patch("/agents/{aid}")
+async def patch_agent(aid: str, body: AgentPatch):
+    upd = {k: v for k, v in body.model_dump().items() if v is not None}
+    agent = await db.agents.find_one({"id": aid}, P)
+    if not agent:
+        raise HTTPException(404, "Agent not found")
+    if "plan" in upd and "quota_limit" not in upd:
+        plan = VENDORS[agent["vendor"]]["plans"].get(upd["plan"])
+        if plan:
+            upd["quota_limit"], upd["window_hours"] = plan
+    if upd:
+        await db.agents.update_one({"id": aid}, {"$set": upd})
+    if "model" in upd:
+        await activity("config", f"{agent['name']} now uses model {upd['model']}", aid)
+    if upd.get("enabled") is False:
+        await engine.handoff_tasks(agent)
+    return await db.agents.find_one({"id": aid}, P)
+
+
+@api.delete("/agents/{aid}")
+async def delete_agent(aid: str):
+    agent = await db.agents.find_one({"id": aid}, P)
+    if agent:
+        await engine.handoff_tasks(agent)
+        await db.agents.delete_one({"id": aid})
+        await db.channels.delete_many({"agent_id": aid})
+    return {"ok": True}
+
+
+@api.get("/agents/{aid}/models")
+async def agent_models(aid: str):
+    a = await db.agents.find_one({"id": aid}, P)
+    if not a:
+        raise HTTPException(404, "Agent not found")
+    if a.get("runtime") == "connector":
+        c = await db.connectors.find_one({"id": a.get("connector_id")}, P) or {}
+        found = next((x for x in c.get("clis", []) if x.get("vendor") == a["vendor"]), None)
+        ids = (found or {}).get("models") or CLI_DEFAULT_MODELS.get(a["vendor"], ["default"])
+        return {"source": "connector" if found else "defaults", "models": [{"id": m, "label": m} for m in ids]}
+    return {"source": "built-in", "models": [{"id": m, **MODELS[m]} for m in VENDORS[a["vendor"]]["models"]]}
+
+
+@api.post("/agents/{aid}/simulate-limit")
+async def simulate_limit(aid: str):
+    a = await db.agents.find_one({"id": aid}, P)
+    if not a:
+        raise HTTPException(404, "Agent not found")
+    await db.agents.update_one({"id": aid}, {"$set": {"quota_used": a["quota_limit"], "reset_at": iso(now() + timedelta(minutes=2))}})
+    await engine.cooldown(aid, "usage limit reached (simulated)")
+    return await db.agents.find_one({"id": aid}, P)
+
+
+@api.post("/agents/{aid}/restore")
+async def restore_agent(aid: str):
+    a = await db.agents.find_one({"id": aid}, P)
+    if not a:
+        raise HTTPException(404, "Agent not found")
+    await db.agents.update_one({"id": aid}, {"$set": {"status": "idle", "quota_used": 0, "cooldown_reason": None,
+                                                      "reset_at": iso(now() + timedelta(hours=a["window_hours"]))}})
+    await activity("restore", f"{a['name']} restored manually by owner", aid)
+    return await db.agents.find_one({"id": aid}, P)
+
+
+# ---------- projects ----------
+@api.get("/projects")
+async def list_projects():
+    return (await overview())["projects"]
+
+
+@api.post("/projects")
+async def create_project(p: ProjectIn):
+    return await make_project(p)
+
+
+@api.get("/projects/{pid}")
+async def get_project(pid: str):
+    p = await db.projects.find_one({"id": pid}, P)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    p["stages"] = stages_for(p)
+    p["tasks"] = await db.tasks.find({"project_id": pid}, P).sort("created_at", 1).to_list(500)
+    p["approvals"] = await db.approvals.find({"project_id": pid, "status": "pending"}, P).to_list(50)
+    p["channel_id"] = await project_channel(pid)
+    return p
+
+
+@api.patch("/projects/{pid}")
+async def patch_project(pid: str, body: ProjectPatch):
+    upd = {k: v for k, v in body.model_dump().items() if v is not None}
+    if upd:
+        await db.projects.update_one({"id": pid}, {"$set": upd})
+    if "autopilot" in upd:
+        await activity("autopilot", f"Autopilot {'on' if upd['autopilot'] else 'paused'}", None, pid)
+    return await get_project(pid)
+
+
+@api.delete("/projects/{pid}")
+async def delete_project(pid: str):
+    for c in ["tasks", "approvals"]:
+        await db[c].delete_many({"project_id": pid})
+    await db.channels.delete_many({"project_id": pid})
+    await db.projects.delete_one({"id": pid})
+    return {"ok": True}
+
+
+@api.get("/projects/{pid}/git")
+async def project_git(pid: str):
+    p = await db.projects.find_one({"id": pid}, P)
+    m = re.search(r"github\.com[/:]([^/]+)/([^/.\s]+)", (p or {}).get("repo_url", ""))
+    if not m:
+        return {"connected": False, "reason": "Add a GitHub repository URL to this project to see branches and commits."}
+    owner, repo = m.group(1), m.group(2)
+    headers = {"Accept": "application/vnd.github+json"}
+    if os.environ.get("GITHUB_TOKEN"):
+        headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+    base = f"https://api.github.com/repos/{owner}/{repo}"
+    async with httpx.AsyncClient(timeout=10, headers=headers) as h:
+        r = await h.get(base)
+        if r.status_code != 200:
+            return {"connected": False, "reason": f"GitHub returned {r.status_code}. Private repos need a GitHub token."}
+        info = r.json()
+        br, cm, pr = await asyncio.gather(h.get(f"{base}/branches?per_page=10"), h.get(f"{base}/commits?per_page=8"),
+                                          h.get(f"{base}/pulls?per_page=5"))
+    return {"connected": True, "authenticated": bool(os.environ.get("GITHUB_TOKEN")), "repo": info["full_name"],
+            "default_branch": info.get("default_branch"), "stars": info.get("stargazers_count"),
+            "branches": [b["name"] for b in br.json()] if br.status_code == 200 else [],
+            "commits": [{"sha": c["sha"][:7], "message": c["commit"]["message"].split("\n")[0], "author": c["commit"]["author"]["name"],
+                         "date": c["commit"]["author"]["date"]} for c in cm.json()] if cm.status_code == 200 else [],
+            "pulls": [{"number": x["number"], "title": x["title"], "user": x["user"]["login"]} for x in pr.json()] if pr.status_code == 200 else []}
+
+
+# ---------- tasks ----------
+@api.get("/tasks")
+async def list_tasks(project_id: Optional[str] = None):
+    q = {"project_id": project_id} if project_id else {}
+    return await db.tasks.find(q, P).sort("created_at", -1).to_list(1000)
+
+
+@api.post("/tasks")
+async def create_task(t: TaskIn):
+    p = await db.projects.find_one({"id": t.project_id}, P)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    doc = await engine.create_task(t.project_id, stages_for(p)[p["stage_index"]]["key"], t.title, t.description, t.role, t.priority, "owner")
+    await activity("task", f"Owner created task \"{t.title}\"", None, t.project_id)
+    return doc
+
+
+@api.get("/tasks/{tid}")
+async def get_task(tid: str):
+    t = await db.tasks.find_one({"id": tid}, P)
+    if not t:
+        raise HTTPException(404, "Task not found")
+    return t
+
+
+@api.patch("/tasks/{tid}")
+async def patch_task(tid: str, body: TaskPatch):
+    t = await db.tasks.find_one({"id": tid}, P)
+    if not t:
+        raise HTTPException(404, "Task not found")
+    if tid in engine.running:
+        raise HTTPException(409, "An agent is working on this task right now")
+    upd, push = {}, None
+    if body.assignee_id:
+        upd.update({"assignee_id": body.assignee_id, "status": "assigned", "assign_reason": "assigned by owner"})
+    if body.status:
+        upd["status"] = body.status
+        if body.status == "backlog":
+            upd["assignee_id"] = None
+    if body.priority is not None:
+        upd["priority"] = body.priority
+    if body.note:
+        push = {"checkpoints": {"at": iso(), "kind": "owner", "by": "Owner", "text": body.note}}
+    op = {"$set": upd}
+    if push:
+        op["$push"] = push
+    await db.tasks.update_one({"id": tid}, op)
+    if upd.get("status") == "done":
+        await engine.check_stage(t["project_id"])
+    return await db.tasks.find_one({"id": tid}, P)
+
+
+# ---------- chat ----------
+@api.get("/channels")
+async def list_channels():
+    return await db.channels.find({}, P).sort("created_at", 1).to_list(500)
+
+
+@api.post("/channels")
+async def create_channel(body: ChannelIn):
+    doc = {"id": uid(), "name": re.sub(r"[^a-z0-9-]+", "-", body.name.lower()).strip("-"), "kind": "channel", "created_at": iso()}
+    await db.channels.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+
+@api.get("/channels/{cid}/messages")
+async def channel_messages(cid: str, limit: int = Query(100, le=300)):
+    msgs = await db.messages.find({"channel_id": cid}, P).sort("created_at", -1).limit(limit).to_list(limit)
+    return list(reversed(msgs))
+
+
+async def pick_responder(ch, text):
+    agents = await db.agents.find({"enabled": {"$ne": False}}, P).to_list(200)
+    if ch["kind"] == "dm":
+        return next((a for a in agents if a["id"] == ch["agent_id"]), None)
+    low = text.lower()
+    for a in agents:
+        if "@" + a["name"].lower().replace(" ", "") in low.replace(" ", "") or f"@{a['name'].lower()}" in low:
+            return a
+    active = [a for a in agents if a["status"] != "cooldown"]
+    return next((a for a in active if a["role"] == "pm"), active[0] if active else None)
+
+
+def sse(obj):
+    return f"data: {json.dumps(obj)}\n\n"
+
+
+@api.post("/channels/{cid}/send")
+async def send_message(cid: str, body: SendIn):
+    ch = await db.channels.find_one({"id": cid}, P)
+    if not ch:
+        raise HTTPException(404, "Channel not found")
+    user_msg = await post_message(cid, "user", "owner", body.text)
+    agent = await pick_responder(ch, body.text)
+
+    async def gen():
+        yield sse({"type": "user", "message": user_msg})
+        if not agent:
+            yield sse({"type": "done", "message": None})
+            return
+        if agent["status"] == "cooldown":
+            m = await post_message(cid, "system", None, f"{agent['name']} is in cooldown until {parse(agent['reset_at']).strftime('%H:%M UTC')}. Mention another teammate with @name.")
+            yield sse({"type": "done", "message": m})
+            return
+        yield sse({"type": "start", "agent_id": agent["id"]})
+        project = await db.projects.find_one({"id": ch.get("project_id")}, P) if ch.get("project_id") else \
+            await db.projects.find_one({"status": "active"}, P, sort=[("created_at", -1)])
+        hist = await channel_messages(cid, 14)
+        names = {a["id"]: a["name"] for a in await db.agents.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(200)}
+        transcript = "\n".join(f"{'Owner' if m['sender_type'] == 'user' else names.get(m['sender_id'], 'System')}: {m['text'][:600]}" for m in hist)
+        team = ", ".join(f"{a['name']} ({ROLES[a['role']]['label']}, {a['status']})" for a in await db.agents.find({}, P).to_list(50))
+        ctx = ""
+        if project:
+            st = stages_for(project)[project["stage_index"]]["name"]
+            open_t = await db.tasks.find({"project_id": project["id"], "status": {"$ne": "done"}}, {"_id": 0, "title": 1, "status": 1}).to_list(15)
+            ctx = (f"Active project: {project['name']} — {project['description'][:400]}. Stage: {st}. Open tasks: "
+                   + "; ".join(f"{t['title']} [{t['status']}]" for t in open_t))
+        system = engine.work_system(agent, await engine.company()) + (
+            f"\nYou are chatting with the owner in #{ch['name']}. Team: {team}. {ctx}\n"
+            "Reply conversationally and briefly (under 150 words). If the owner asks for new work, add lines exactly like "
+            "'TASK: <title> | <role>' (roles: pm, architect, developer, tester, reviewer, devops) and they will be created automatically.")
+        prompt = f"Conversation so far:\n{transcript}\n\nReply as {agent['name']}."
+        buf = []
+        try:
+            async for ev in engine.chat_client(agent.get("model"), system, uid()).stream_message(UserMessage(text=prompt)):
+                if isinstance(ev, TextDelta):
+                    buf.append(ev.content)
+                    yield sse({"type": "delta", "text": ev.content})
+                elif isinstance(ev, StreamDone):
+                    break
+        except Exception as e:
+            buf.append(f"(I couldn't respond: {str(e)[:120]})")
+        text = "".join(buf).strip()
+        created = []
+        if project:
+            for title, role in re.findall(r"TASK:\s*(.+?)\s*\|\s*(\w+)", text):
+                t = await engine.create_task(project["id"], stages_for(project)[project["stage_index"]]["key"], title,
+                                             f"Requested by owner in chat: {body.text[:300]}", role if role in ROLES else "developer", 3, agent["id"])
+                created.append(t["title"])
+            if created:
+                await activity("task", f"{agent['name']} created {len(created)} task(s) from chat", agent["id"], project["id"])
+        msg = await post_message(cid, "agent", agent["id"], text, {"created_tasks": created})
+        await engine.record_usage(agent, engine.est_tokens(system, prompt, text), agent.get("model"), "chat")
+        yield sse({"type": "done", "message": msg})
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ---------- approvals ----------
+@api.get("/approvals")
+async def list_approvals(status: str = "pending"):
+    q = {} if status == "all" else {"status": status}
+    return await db.approvals.find(q, P).sort("created_at", -1).to_list(200)
+
+
+@api.post("/approvals/{apid}/decide")
+async def decide(apid: str, body: DecideIn):
+    ap = await db.approvals.find_one({"id": apid, "status": "pending"}, P)
+    if not ap:
+        raise HTTPException(404, "Approval not found or already decided")
+    approved = body.decision == "approve"
+    await db.approvals.update_one({"id": apid}, {"$set": {"status": "approved" if approved else "rejected", "note": body.note, "decided_at": iso()}})
+    p = await db.projects.find_one({"id": ap["project_id"]}, P)
+    ch = await project_channel(ap["project_id"])
+    if ap["type"] == "stage_gate":
+        if approved:
+            asyncio.create_task(engine.start_stage(p["id"], p["stage_index"] + 1))
+        else:
+            st = stages_for(p)[p["stage_index"]]
+            await engine.create_task(p["id"], st["key"], f"Rework {st['name']} per owner feedback",
+                                     body.note or "Owner requested changes.", st["role"], 3, "owner")
+    elif ap["type"] == "complete" and approved:
+        await db.projects.update_one({"id": p["id"]}, {"$set": {"status": "completed", "completed_at": iso()}})
+    elif ap["type"] == "escalation":
+        await db.tasks.update_one({"id": ap["task_id"]}, {"$set": {"status": "backlog", "assignee_id": None},
+                                                          "$push": {"checkpoints": {"at": iso(), "kind": "owner", "by": "Owner",
+                                                                                    "text": f"Owner decision ({'approved' if approved else 'declined'}): {body.note or 'no extra notes'}. Do not escalate again; proceed."}}})
+    await post_message(ch, "user", "owner", f"{'Approved' if approved else 'Declined'}: {ap['title']}" + (f" — {body.note}" if body.note else ""))
+    await activity("decision", f"Owner {'approved' if approved else 'declined'}: {ap['title']}", None, ap["project_id"])
+    return {"ok": True}
+
+
+# ---------- activity & usage ----------
+@api.get("/activity")
+async def list_activity(limit: int = Query(80, le=300), project_id: Optional[str] = None):
+    q = {"project_id": project_id} if project_id else {}
+    return await db.activity.find(q, P).sort("created_at", -1).limit(limit).to_list(limit)
+
+
+@api.get("/usage")
+async def usage():
+    agents = await db.agents.find({}, P).to_list(200)
+    days = [(now() - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
+    rows = await db.usage_events.aggregate([{"$match": {"day": {"$in": days}}},
+                                            {"$group": {"_id": {"day": "$day", "agent": "$agent_id"}, "t": {"$sum": "$tokens"}}}]).to_list(2000)
+    series = []
+    for d in days:
+        row = {"day": d[5:]}
+        for a in agents:
+            row[a["name"]] = next((r["t"] for r in rows if r["_id"]["day"] == d and r["_id"]["agent"] == a["id"]), 0)
+        series.append(row)
+    by_model = await db.usage_events.aggregate([{"$group": {"_id": "$model", "t": {"$sum": "$tokens"}, "calls": {"$sum": 1}}}]).to_list(50)
+    by_kind = await db.usage_events.aggregate([{"$group": {"_id": "$kind", "t": {"$sum": "$tokens"}}}]).to_list(20)
+    return {"agents": agents, "series": series, "by_model": [{"model": r["_id"], "tokens": r["t"], "calls": r["calls"]} for r in by_model],
+            "by_kind": [{"kind": r["_id"], "tokens": r["t"]} for r in by_kind]}
+
+
+@api.get("/orchestrator")
+async def orchestrator():
+    return {"running": list(engine.running), "max_parallel": engine.MAX_PARALLEL}
+
+
+# ---------- connectors ----------
+@api.get("/connectors")
+async def list_connectors():
+    cs = await db.connectors.find({}, P).to_list(100)
+    for c in cs:
+        c["online"] = bool(c.get("last_seen") and (now() - parse(c["last_seen"])).total_seconds() < engine.CONNECTOR_ONLINE_SECS)
+        c["jobs_done"] = await db.connector_jobs.count_documents({"connector_id": c["id"], "status": "done"})
+    return cs
+
+
+@api.post("/connectors")
+async def create_connector(body: ConnectorIn):
+    doc = {"id": uid(), "name": body.name, "token": "aos_" + pysecrets.token_urlsafe(24), "machine": "", "clis": [],
+           "last_seen": None, "created_at": iso()}
+    await db.connectors.insert_one(doc)
+    doc.pop("_id", None)
+    await activity("connector", f"Connector \"{body.name}\" created")
+    return doc
+
+
+@api.delete("/connectors/{cid}")
+async def delete_connector(cid: str):
+    await db.connectors.delete_one({"id": cid})
+    return {"ok": True}
+
+
+@api.get("/connector/script", response_class=PlainTextResponse)
+async def connector_script():
+    return (ROOT_DIR / "connector_agent.py").read_text()
+
+
+async def conn_by_token(token):
+    c = await db.connectors.find_one({"token": token}, P)
+    if not c:
+        raise HTTPException(401, "Invalid connector token")
+    return c
+
+
+@api.post("/connector/heartbeat")
+async def heartbeat(body: HeartbeatIn):
+    c = await conn_by_token(body.token)
+    first = not c.get("last_seen")
+    await db.connectors.update_one({"id": c["id"]}, {"$set": {"last_seen": iso(), "machine": body.machine, "clis": body.clis}})
+    if first:
+        await activity("connector", f"Connector \"{c['name']}\" came online from {body.machine} with {len(body.clis)} CLI(s)")
+    return {"ok": True}
+
+
+@api.post("/connector/poll")
+async def poll(body: PollIn):
+    c = await conn_by_token(body.token)
+    await db.connectors.update_one({"id": c["id"]}, {"$set": {"last_seen": iso()}})
+    job = await db.connector_jobs.find_one_and_update({"connector_id": c["id"], "status": "queued"},
+                                                      {"$set": {"status": "running", "picked_at": iso()}},
+                                                      projection=P, sort=[("created_at", 1)])
+    return {"job": job}
+
+
+@api.post("/connector/result")
+async def connector_result(body: ResultIn):
+    c = await conn_by_token(body.token)
+    job = await db.connector_jobs.find_one({"id": body.job_id, "connector_id": c["id"]}, P)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    await db.connector_jobs.update_one({"id": job["id"]}, {"$set": {"status": "done" if body.ok else "failed", "output": body.output[:20000], "finished_at": iso()}})
+    agent = await db.agents.find_one({"id": job["agent_id"]}, P)
+    engine.running.discard(job["task_id"])
+    await db.agents.update_one({"id": agent["id"], "status": "working"}, {"$set": {"status": "idle", "current_task_id": None}})
+    await engine.record_usage(agent, engine.est_tokens(job["prompt"], body.output), agent.get("model"), job["mode"])
+    if body.limit_hit:
+        await db.tasks.update_one({"id": job["task_id"]}, {"$push": {"checkpoints": {"at": iso(), "kind": "partial", "by": agent["name"], "text": body.output[:1500]}}})
+        await engine.cooldown(agent["id"], "CLI reported usage limit")
+    elif body.ok:
+        await engine.finalize(job["task_id"], agent["id"], job["mode"], body.output)
+    else:
+        await db.tasks.update_one({"id": job["task_id"]}, {"$set": {"status": "review" if job["mode"] == "review" else "backlog", "assignee_id": None},
+                                                           "$push": {"checkpoints": {"at": iso(), "kind": "error", "by": agent["name"], "text": body.output[:500]}}})
+    return {"ok": True}
+
+
+app.include_router(api)
+app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+                   allow_methods=["*"], allow_headers=["*"])
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+
 
 @app.on_event("startup")
-async def start_index_build():
-    app.state.index_task = asyncio.create_task(ensure_indexes())  # background: a big index build must not block boot
+async def startup():
+    app.state.index_task = asyncio.create_task(ensure_indexes())
+    app.state.loop_task = asyncio.create_task(engine.loop())
+
 
 @app.on_event("shutdown")
-async def shutdown_db_client():
-    app.state.index_task.cancel()  # stop a build still running before its client closes
-    with suppress(asyncio.CancelledError):
-        await app.state.index_task
+async def shutdown():
+    for t in (app.state.index_task, app.state.loop_task):
+        t.cancel()
+        with suppress(asyncio.CancelledError):
+            await t
     client.close()

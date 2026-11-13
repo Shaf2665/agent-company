@@ -1,0 +1,63 @@
+import { useState } from "react";
+import { usePoll } from "../lib/api";
+import { useStore } from "../lib/store";
+import { AgentAvatar, PageHeader, RoleTag } from "../components/common";
+import TaskSheet from "../components/TaskSheet";
+import { Sel } from "./Agents";
+
+const COLS = [
+  { key: "todo", label: "To do", statuses: ["backlog", "assigned"], dot: "bg-slate-400" },
+  { key: "doing", label: "In progress", statuses: ["in_progress"], dot: "bg-sky-400" },
+  { key: "review", label: "Peer review", statuses: ["review", "in_review"], dot: "bg-amber-400" },
+  { key: "blocked", label: "Needs you", statuses: ["blocked"], dot: "bg-rose-400" },
+  { key: "done", label: "Done", statuses: ["done"], dot: "bg-emerald-400" },
+];
+
+export default function Board() {
+  const { byId, agents } = useStore();
+  const [projects] = usePoll("/projects", 10000);
+  const [pid, setPid] = useState("all");
+  const [aid, setAid] = useState("all");
+  const [tasks, reload] = usePoll(pid === "all" ? "/tasks" : `/tasks?project_id=${pid}`, 3500);
+  const [sel, setSel] = useState(null);
+  const list = (tasks || []).filter((t) => aid === "all" || t.assignee_id === aid || t.author_id === aid);
+  const pname = Object.fromEntries((projects || []).map((p) => [p.id, p.name]));
+  return (
+    <div>
+      <PageHeader title="Task Board" sub="Every task across your projects. The orchestrator moves cards automatically — click any card to see progress, reassign it or leave guidance.">
+        <Sel testid="board-project-filter" className="w-48" value={pid} onChange={setPid} items={[["all", "All projects"], ...(projects || []).map((p) => [p.id, p.name])]} />
+        <Sel testid="board-agent-filter" className="w-40" value={aid} onChange={setAid} items={[["all", "All agents"], ...agents.map((a) => [a.id, a.name])]} />
+      </PageHeader>
+      <div className="flex gap-4 overflow-x-auto pb-4">
+        {COLS.map((c) => {
+          const items = list.filter((t) => c.statuses.includes(t.status));
+          return (
+            <div key={c.key} className="w-[290px] shrink-0" data-testid={`board-col-${c.key}`}>
+              <div className="flex items-center gap-2 px-1 mb-3"><span className={`h-2 w-2 rounded-full ${c.dot}`} /><span className="text-sm text-slate-300">{c.label}</span><span className="text-xs font-mono text-slate-600">{items.length}</span></div>
+              <div className="space-y-2 min-h-[200px] rounded-xl bg-white/[0.015] p-2 border border-white/[0.04]">
+                {items.map((t) => {
+                  const a = byId[t.assignee_id];
+                  return (
+                    <button key={t.id} onClick={() => setSel(t.id)} className="w-full text-left p-3 rounded-lg bg-[#121722] border border-white/[0.06] lift" data-testid={`board-card-${t.id}`}>
+                      <div className="text-[11px] text-slate-500 truncate">{pname[t.project_id]}</div>
+                      <div className="text-sm text-slate-100 mt-1 leading-snug">{t.title}</div>
+                      <div className="flex items-center justify-between mt-3">
+                        <RoleTag role={t.role} />
+                        <div className="flex items-center gap-1.5">
+                          {t.handoffs > 0 && <span className="text-[10px] text-violet-300" title="Handed off between agents">↻{t.handoffs}</span>}
+                          {t.status === "in_review" && <span className="text-[10px] text-amber-300">reviewing</span>}
+                          {a && <AgentAvatar agent={a} size={20} />}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <TaskSheet taskId={sel} onClose={() => setSel(null)} onChange={reload} />
+    </div>
+  );
+}

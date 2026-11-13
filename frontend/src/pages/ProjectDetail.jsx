@@ -1,0 +1,144 @@
+import { useState } from "react";
+import { useParams, Link } from "react-router-dom";
+import { Plus, Loader2, GitBranch, GitCommit, MessagesSquare, Check, X } from "lucide-react";
+import { toast } from "sonner";
+import { api, timeAgo, usePoll } from "../lib/api";
+import { useStore } from "../lib/store";
+import { Button } from "../components/ui/button";
+import { Switch } from "../components/ui/switch";
+import { Input } from "../components/ui/input";
+import { Textarea } from "../components/ui/textarea";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "../components/ui/dialog";
+import { AgentAvatar, Card, Empty, RoleTag, Stepper, TaskStatus } from "../components/common";
+import TaskSheet from "../components/TaskSheet";
+import { Sel } from "./Agents";
+import { ActivityFeed } from "./Overview";
+
+function GitPanel({ pid, repo, onSave }) {
+  const [git] = usePoll(`/projects/${pid}/git`, 60000);
+  const [url, setUrl] = useState(repo);
+  return (
+    <div className="space-y-4">
+      <div className="flex gap-2"><Input data-testid="repo-url-input" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://github.com/owner/repo" className="bg-white/[0.03] border-white/10" /><Button variant="secondary" onClick={() => onSave(url)} data-testid="repo-save-btn">Save</Button></div>
+      {!git ? <Loader2 className="h-4 w-4 animate-spin text-slate-500" /> : !git.connected ? <p className="text-sm text-slate-500" data-testid="git-status">{git.reason}</p> : (
+        <div className="grid md:grid-cols-2 gap-4" data-testid="git-panel">
+          <Card className="p-4"><div className="text-xs text-slate-500 mb-2 flex items-center gap-1.5"><GitBranch className="h-3.5 w-3.5" />{git.repo} · {git.branches.length} branches</div>
+            {git.branches.map((b) => <div key={b} className="text-sm font-mono text-slate-300 py-0.5">{b}{b === git.default_branch && <span className="text-[10px] text-sky-400 ml-2">default</span>}</div>)}
+            {git.pulls.length > 0 && <div className="mt-3 text-xs text-slate-500">Open PRs</div>}
+            {git.pulls.map((p) => <div key={p.number} className="text-sm text-slate-300">#{p.number} {p.title}</div>)}
+          </Card>
+          <Card className="p-4"><div className="text-xs text-slate-500 mb-2 flex items-center gap-1.5"><GitCommit className="h-3.5 w-3.5" />Recent commits</div>
+            {git.commits.map((c) => <div key={c.sha} className="py-1.5 border-b border-white/5 last:border-0"><div className="text-sm text-slate-300 truncate">{c.message}</div><div className="text-[11px] font-mono text-slate-500">{c.sha} · {c.author} · {timeAgo(c.date)}</div></div>)}
+          </Card>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function GateCard({ ap, reload }) {
+  const [note, setNote] = useState("");
+  const decide = async (decision) => { await api.post(`/approvals/${ap.id}/decide`, { decision, note }); toast.success(decision === "approve" ? "Approved — the team continues" : "Sent back with your feedback"); reload(); };
+  return (
+    <Card className="p-5 border-amber-500/30 bg-amber-500/[0.04]" data-testid={`gate-${ap.id}`}>
+      <div className="text-xs font-mono uppercase tracking-widest text-amber-300">Your approval needed</div>
+      <div className="font-heading text-slate-100 mt-2">{ap.title}</div>
+      <p className="text-sm text-slate-400 mt-1">{ap.detail}</p>
+      <Textarea rows={2} placeholder="Optional feedback" value={note} onChange={(e) => setNote(e.target.value)} className="mt-3 bg-white/[0.03] border-white/10 text-sm" data-testid="gate-note" />
+      <div className="flex gap-2 mt-3"><Button onClick={() => decide("approve")} className="bg-emerald-500 hover:bg-emerald-400 text-white" data-testid="gate-approve"><Check className="h-4 w-4 mr-1" />Approve</Button><Button variant="ghost" onClick={() => decide("reject")} data-testid="gate-reject"><X className="h-4 w-4 mr-1" />Request changes</Button></div>
+    </Card>
+  );
+}
+
+export default function ProjectDetail() {
+  const { id } = useParams();
+  const { byId } = useStore();
+  const [p, reload] = usePoll(`/projects/${id}`, 3500);
+  const [act] = usePoll(`/activity?project_id=${id}&limit=40`, 4000);
+  const [sel, setSel] = useState(null);
+  const [add, setAdd] = useState(null);
+  if (!p) return null;
+  const stage = p.stages[p.stage_index];
+  const stageTasks = p.tasks.filter((t) => t.stage_key === stage.key);
+  const done = stageTasks.filter((t) => t.status === "done").length;
+  const patch = async (body) => { await api.patch(`/projects/${id}`, body); reload(); };
+  const createTask = async () => { await api.post("/tasks", { ...add, project_id: id }); setAdd(null); reload(); toast.success("Task added to backlog"); };
+  return (
+    <div>
+      <div className="flex flex-col md:flex-row justify-between gap-4 mb-6 fade-up">
+        <div>
+          <div className="text-xs font-mono uppercase tracking-widest text-slate-500"><Link to="/projects" className="hover:text-slate-300">Projects</Link> / {p.lifecycle}</div>
+          <h1 className="font-heading text-3xl font-semibold text-slate-50 mt-2" data-testid="project-title">{p.name}</h1>
+          <p className="text-sm text-slate-400 mt-1 max-w-2xl">{p.description}</p>
+        </div>
+        <div className="flex items-center gap-3 h-fit">
+          {p.channel_id && <Link to={`/chat/${p.channel_id}`}><Button variant="ghost" size="sm" data-testid="project-chat-btn"><MessagesSquare className="h-4 w-4 mr-1" />Project chat</Button></Link>}
+          <label className="flex items-center gap-2 text-sm text-slate-300 px-3 py-1.5 rounded-full border border-white/10"><Switch checked={p.autopilot} onCheckedChange={(v) => patch({ autopilot: v })} data-testid="autopilot-switch" />Autopilot</label>
+        </div>
+      </div>
+      <Stepper stages={p.stages} index={p.stage_index} status={p.status} />
+      <div className="grid lg:grid-cols-12 gap-6 mt-6">
+        <Card className="lg:col-span-8 p-6" data-testid="current-stage-card">
+          {p.status === "completed" ? <div className="font-heading text-xl text-emerald-300">Project completed. Great work, team.</div> : (
+            <>
+              <div className="text-xs font-mono uppercase tracking-widest text-sky-400">Now · Stage {p.stage_index + 1} of {p.stages.length}</div>
+              <div className="font-heading text-2xl text-slate-50 mt-2">{stage.name}</div>
+              <p className="text-sm text-slate-400 mt-1">{stage.explain}</p>
+              <div className="flex items-center gap-3 mt-5"><div className="flex-1 h-1.5 bg-white/5 rounded-full overflow-hidden"><div className="h-full bg-sky-500 transition-[width] duration-700" style={{ width: `${stageTasks.length ? (done / stageTasks.length) * 100 : 0}%` }} /></div><span className="text-xs font-mono text-slate-400">{done}/{stageTasks.length}</span></div>
+              {p.planning && <div className="flex items-center gap-2 text-sm text-sky-300 mt-4" data-testid="planning-indicator"><Loader2 className="h-4 w-4 animate-spin" />The PM is breaking this stage into tasks…</div>}
+              {!p.autopilot && <div className="text-sm text-amber-300 mt-4">Autopilot is paused — agents won't pick up new work until you turn it on.</div>}
+            </>
+          )}
+        </Card>
+        <div className="lg:col-span-4 space-y-4">{p.approvals.map((ap) => <GateCard key={ap.id} ap={ap} reload={reload} />)}
+          {!p.approvals.length && <Card className="p-5 text-sm text-slate-500">No decisions pending. You'll be asked to approve when this stage is complete.</Card>}</div>
+      </div>
+      <Tabs defaultValue="tasks" className="mt-8">
+        <TabsList className="bg-white/[0.03] border border-white/5">
+          <TabsTrigger value="tasks" data-testid="tab-tasks">Tasks</TabsTrigger><TabsTrigger value="docs" data-testid="tab-docs">Deliverables ({p.docs.length})</TabsTrigger>
+          <TabsTrigger value="git" data-testid="tab-git">Git</TabsTrigger><TabsTrigger value="activity" data-testid="tab-activity">Activity</TabsTrigger>
+        </TabsList>
+        <TabsContent value="tasks" className="mt-4">
+          <div className="flex justify-end mb-3"><Button size="sm" variant="secondary" onClick={() => setAdd({ title: "", description: "", role: "developer", priority: 2 })} data-testid="add-task-btn"><Plus className="h-4 w-4 mr-1" />Add task</Button></div>
+          <div className="space-y-6">
+            {p.stages.filter((s) => p.tasks.some((t) => t.stage_key === s.key)).map((s) => (
+              <div key={s.key}><div className="text-[10px] font-mono uppercase tracking-widest text-slate-500 mb-2">{s.name}</div>
+                <Card className="divide-y divide-white/5">
+                  {p.tasks.filter((t) => t.stage_key === s.key).map((t) => (
+                    <button key={t.id} onClick={() => setSel(t.id)} className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-white/[0.02]" data-testid={`task-row-${t.id}`}>
+                      <TaskStatus status={t.status} /><span className="flex-1 text-sm text-slate-200 truncate">{t.title}</span><RoleTag role={t.role} />
+                      {byId[t.assignee_id] ? <AgentAvatar agent={byId[t.assignee_id]} size={22} /> : <span className="w-[22px]" />}
+                    </button>
+                  ))}
+                </Card></div>
+            ))}
+          </div>
+        </TabsContent>
+        <TabsContent value="docs" className="mt-4 space-y-3">
+          {!p.docs.length && <Empty title="No deliverables yet" text="Requirements, designs, code and test plans appear here as agents finish tasks. Every agent reads these as shared project context." />}
+          {[...p.docs].reverse().map((d) => (
+            <details key={d.id} className="rounded-xl border border-white/[0.07] bg-[#10141D] p-4 group" data-testid={`doc-${d.id}`}>
+              <summary className="cursor-pointer text-sm text-slate-200 flex justify-between"><span>{d.title}</span><span className="text-xs text-slate-500">{d.by} · {timeAgo(d.at)}</span></summary>
+              <div className="text-sm text-slate-400 prose-out mt-3">{d.content}</div>
+            </details>
+          ))}
+        </TabsContent>
+        <TabsContent value="git" className="mt-4"><GitPanel pid={id} repo={p.repo_url} onSave={(repo_url) => patch({ repo_url })} /></TabsContent>
+        <TabsContent value="activity" className="mt-4"><Card className="p-4"><ActivityFeed items={act} byId={byId} /></Card></TabsContent>
+      </Tabs>
+      <TaskSheet taskId={sel} onClose={() => setSel(null)} onChange={reload} />
+      <Dialog open={!!add} onOpenChange={(o) => !o && setAdd(null)}>
+        <DialogContent className="bg-[#10141D] border-white/10 text-slate-200">
+          <DialogHeader><DialogTitle className="font-heading">Add a task</DialogTitle></DialogHeader>
+          {add && <>
+            <Input data-testid="new-task-title" placeholder="Title" value={add.title} onChange={(e) => setAdd({ ...add, title: e.target.value })} className="bg-white/[0.03] border-white/10" />
+            <Textarea data-testid="new-task-desc" placeholder="Details" value={add.description} onChange={(e) => setAdd({ ...add, description: e.target.value })} className="bg-white/[0.03] border-white/10" />
+            <Sel testid="new-task-role" value={add.role} onChange={(role) => setAdd({ ...add, role })} items={[["pm", "Project Manager"], ["architect", "Architect"], ["developer", "Developer"], ["tester", "QA Tester"], ["reviewer", "Code Reviewer"], ["devops", "DevOps Engineer"]]} />
+            <div className="flex justify-end"><Button disabled={!add.title} onClick={createTask} className="bg-sky-500 hover:bg-sky-400 text-white" data-testid="new-task-create">Add to backlog</Button></div>
+          </>}
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

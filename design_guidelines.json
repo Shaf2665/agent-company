@@ -1,0 +1,121 @@
+{
+  "theme": "dark",
+  "archetype": "THE PERFORMANCE PRO / SWISS HIGH-CONTRAST TECH (Linear & Slack Inspired)",
+  "context": "Dashboard & SaaS Admin Platform - Virtual AI Software Development Company (AgentOS)",
+  "typography": {
+    "heading_font": "Outfit, sans-serif",
+    "body_font": "Inter, sans-serif",
+    "code_font": "JetBrains Mono, Source Code Pro, monospace",
+    "hierarchy": {
+      "h1_hero": "text-3xl sm:text-4xl lg:text-5xl font-bold tracking-tight text-slate-100 leading-tight",
+      "h2_section": "text-xl sm:text-2xl font-semibold tracking-tight text-slate-100",
+      "h3_subsection": "text-lg sm:text-xl font-medium tracking-normal text-slate-200",
+      "h4_card_title": "text-base font-semibold text-slate-200 tracking-normal",
+      "body_text": "text-sm text-slate-400 leading-relaxed",
+      "mono_label": "text-xs font-mono uppercase tracking-wider text-slate-500",
+      "badge": "text-xs font-medium px-2 py-0.5 rounded-full"
+    },
+    "forbidden_fonts": ["Space Grotesk"]
+  },
+  "colors": {
+    "background_base": "#0B0F17",
+    "surface_card": "#111827",
+    "surface_elevated": "#1E293B",
+    "surface_hover": "#334155",
+    "border_subtle": "rgba(255, 255, 255, 0.08)",
+    "border_highlight": "rgba(255, 255, 255, 0.16)",
+    "primary_brand": "#3B82F6",
+    "accent_cyan": "#06B6D4",
+    "accent_emerald": "#10B981",
+    "accent_amber": "#F59E0B",
+    "accent_purple": "#8B5CF6",
+    "accent_rose": "#F43F5E",
+    "forbidden_colors": ["#1B93A4", "#7351B7"],
+    "text_colors": {
+      "primary": "#F8FAFC",
+      "secondary": "#94A3B8",
+      "muted": "#64748B",
+      "disabled": "#475569"
+    }
+  },
+  "visual_enhancers": {
+    "borders": "1px solid rgba(255, 255, 255, 0.08) with rounded-lg or rounded-xl",
+    "glassmorphism": "backdrop-blur-md bg-slate-900/80 border border-white/10 shadow-2xl",
+    "shadows": "shadow-[0_4px_20px_rgba(0,0,0,0.5)] and inset glow drop-shadow-sm",
+    "noise_texture": "subtle background grid patterns or dot matrix for dark terminal aesthetic",
+    "tracing_beam": "active status indicators with glowing pulse rings (animate-pulse)"
+  },
+  "grids": {
+    "dashboard_mode": "High Density Grid (Mode B)",
+    "columns": "grid-cols-1 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-12",
+    "gap": "gap-4 md:gap-6",
+    "bento_ratios": {
+      "hero_widget": "col-span-full xl:col-span-8 row-span-2",
+      "side_list": "col-span-full xl:col-span-4 row-span-2",
+      "stat_card": "col-span-1 md:col-span-2 xl:col-span-3",
+      "feed_timeline": "col-span-full xl:col-span-6"
+    }
+  },
+  "layouts": {
+    "structure": "Sidebar + Header + Dynamic Main Content Canvas (Linear & Slack hybrid navigation)",
+    "sidebar": "Fixed left 260px dark navigation panel with workspaces, projects, channels, agent status indicators, and quick action trigger",
+    "header": "Sticky top bar with breadcrumbs, active mode switch, quota status summary, CLI status indicator, approvals notification bell, command bar trigger (Cmd+K)",
+    "main_views": [
+      "Overview Dashboard (Metrics, Active Workflows, Agent Utilization, Quick Actions)",
+      "Agent Roster & Models Config (Claude Code, Opus 5.5, Sonnet 5.5, GPT-6 Luna, Cursor, Antigravity, Codex)",
+      "Project SDLC & ADLC Lifecycle Stepper (10 Stages: Requirements -> Planning -> Architecture -> Tasking -> Dev -> Testing -> Review -> Deploy -> Monitor -> Maintenance)",
+      "Kanban Board (Backlog, Assigned, In Dev, Code Review, Testing, Done with filter by Agent/Role)",
+      "Slack-like Team Chat & Channels (#general, #frontend-agent, #qa-desk, DMs with specific agents)",
+      "Approvals & Decision Escalations Inbox (Manager reviews code diffs, deployment requests, structural decisions)",
+      "Usage, Quotas & Cooldown Monitor (Token usage bars, reset countdown timers, model allocation)",
+      "Real-time Activity Log & CLI Connector Status (Local VM bridge status, shell output feed)",
+      "Onboarding Wizard (Guided setup for new Virtual AI Software Development Company)"
+    ]
+  },
+  "motion": {
+    "library": "framer-motion & tailwindcss-animate",
+    "micro_interactions": "smooth transition-colors duration-150 ease-in-out, subtle scale on button press (active:scale-[0.98])",
+    "card_hover": "transition-all duration-200 hover:-translate-y-0.5 hover:border-slate-700 hover:shadow-lg",
+    "pulse_indicators": "animate-ping / animate-pulse for active agent working status",
+    "accessibility": "respect prefers-reduced-motion with motion-reduce:transition-none"
+  },
+  "accessibility": {
+    "apca_contrast": "Ensure white/slate text against dark slate background meets minimum 4.5:1 ratio",
+    "focus_states": "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-950",
+    "aria_labels": "All icon-only buttons, modal triggers, and status badges must include aria-label or title"
+  },
+  "media": {
+    "agent_avatars": [
+      "https://images.unsplash.com/photo-1707396172424-f3293f788364?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDk1Nzd8MHwxfHNlYXJjaHwyfHxkZXZlbG9wZXIlMjBhdmF0YXIlMjBwb3J0cmFpdCUyMGRhcmslMjBtb2RlfGVufDB8fHx8MTc5NDU0NTgxMHww&ixlib=rb-4.1.0&q=85",
+      "https://images.unsplash.com/photo-1707396174323-dd31d3dd4a97?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDk1Nzd8MHwxfHNlYXJjaHwzfHxkZXZlbG9wZXIlMjBhdmF0YXIlMjBwb3J0cmFpdCUyMGRhcmslMjBtb2RlfGVufDB8fHx8MTc5NDU0NTgxMHww&ixlib=rb-4.1.0&q=85",
+      "https://images.unsplash.com/photo-1721571698362-0605b459948b?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDk1Nzd8MHwxfHNlYXJjaHw0fHxkZXZlbG9wZXIlMjBhdmF0YXIlMjBwb3J0cmFpdCUyMGRhcmslMjBtb2RlfGVufDB8fHx8MTc5NDU0NTgxMHww&ixlib=rb-4.1.0&q=85",
+      "https://images.unsplash.com/photo-1740252117012-bb53ad05e370?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDk1Nzd8MHwxfHNlYXJjaHwxfHxkZXZlbG9wZXIlMjBhdmF0YXIlMjBwb3J0cmFpdCUyMGRhcmslMjBtb2RlfGVufDB8fHx8MTc5NDU0NTgxMHww&ixlib=rb-4.1.0&q=85"
+    ]
+  },
+  "3d_libraries": {
+    "recommended": "Lucide-react icons, Recharts for analytics, Canvas particle backgrounds if needed",
+    "chart_components": "Recharts (ResponsiveContainer, AreaChart, BarChart, PieChart) styled with dark theme colors"
+  },
+  "instructions_to_main_agent": [
+    "Use JavaScript (.js, .jsx) files only. Do NOT use .tsx or TypeScript syntax as project is configured for React JS.",
+    "Ensure every interactive component (button, tab, select, input, modal trigger, card link, status badge) includes a `data-testid` attribute (kebab-case).",
+    "Implement full mock data state in frontend to make every section fully functional, rich, interactive, and demonstrable.",
+    "Provide clear tabs or sidebar item navigation to easily switch between Dashboard Overview, Projects SDLC, Kanban, Team Chat, Agents Roster, Usage & Quotas, Approvals Inbox, Activity Feed, CLI Connectors, and Onboarding Wizard.",
+    "Never use generic centered layouts or unstyled default HTML select/input elements. Heavy customization via Tailwind and Shadcn is required.",
+    "Ensure dark mode is locked as default using dark background classes like `bg-[#0B0F17]` and `bg-slate-900`."
+  ],
+  "UNIVERSAL GUIDELINES FOR MAIN AGENT": [
+    "Dark colors look good when used independently without gradients. DO NOT use dark colors as gradients.",
+    "Don't make generic centered layouts, simplistic gradients, and uniform styling.",
+    "Create depth through layered design elements with z-index hierarchy.",
+    "Use glass-morphism effects with backdrop filters (12-24px blur).",
+    "You MUST NOT apply universal transition. Eg: transition: all. This results in breaking transforms. Always add transitions for specific interactive elements like button, input excluding transforms.",
+    "You MUST NOT center align the app container, ie do not add .App { text-align: center; } in the css file. This disrupts the human natural reading flow of text.",
+    "Always use modern button styles like pill-shaped, or sharp button with interaction animations & color relevant to the app style.",
+    "NEVER: use AI assistant Emoji characters like 🤖🧠💭💡🔮🎯 etc for icons. Use Lucide icons (@lucide-react) or Radix icons.",
+    "Every interaction needs micro-animations - hover states, transitions, parallax effects, and entrance animations. Static = dead.",
+    "Use 2-3x more spacing than feels comfortable. Cramped designs look cheap.",
+    "Subtle grain textures, noise overlays, custom cursors, selection states, and loading animations: separates good from extraordinary.",
+    "All interactive and key informational elements MUST include data-testid attribute."
+  ]
+}
