@@ -39,6 +39,7 @@ Connector (single-file Python, stdlib only) on user machines / VMs
 | `catalog.py` | Static catalogs: models, vendors and plans, roles, SDLC/ADLC stages, provider presets, CLI model defaults |
 | `storage.py` | Object storage wrapper and `save_file()` (versioning plus commit record) |
 | `github.py` | Token lookup, code-block extraction, create/merge/close PR |
+| `browser.py` | Agent Browser: SSRF-guarded page proxy (same-origin for inspection), project-drive page serving, page snapshots for agent vision, owner→agent UI change requests |
 | `connector_agent.py` | Downloadable runner: CLI execution, file sync-back, Shared Brain import/export, live watch, preview, undo |
 
 ### Frontend files (`/app/frontend/src`)
@@ -63,7 +64,8 @@ Connector (single-file Python, stdlib only) on user machines / VMs
 6. **Quota & cooldown:** usage is estimated (chars/4), and `quota_used ≥ limit` triggers cooldown. Unfinished tasks are handed off with a checkpoint note, then restored automatically at `reset_at`.
 7. **Collaboration protocol in agent output:** `MEMORY: fact` saves to shared memory, `ASK @Name: q` sends a peer consult, `ESCALATE: q` → CEO triage → Owner. In chat, `TASK: title | role` creates a task, and the CEO can use `ASSIGN: title | role | Agent`.
 8. **Connector protocol:** heartbeat (6s) returns flags `import/export/preview/undo`. Poll returns a job (prompt, shared bundle, visible files). The result can report `limit_hit`, which triggers cooldown. Changed files go back through `/connector/upload`.
-9. **Shared Brain sync:**
+9. **Agent Browser:** pages are proxied (`/api/browser/proxy`) or served from the drive (`/api/browser/project/{pid}/{path}`) on the dashboard's origin. The React inspector reads the iframe DOM directly (selector, computed styles, live edits, console). **Send to agent** creates a task with the selector, the HTML and a before → after style diff. Agents get a `LIVE PREVIEW` snapshot (title, headings, text, colors, fonts, CSS variables) of each URL in their task and of the project `preview_url`. Code blocks in deliverables marked `File: path` are saved as real drive files, so they can be previewed.
+10. **Shared Brain sync:**
    - Import from every CLI's native config (deduped by kind+name).
    - Export into each CLI's format, inside marked blocks, with `.agentos.bak` backups.
    - Dry-run preview before pushing, a snapshot on every push, and one-click undo.
@@ -172,6 +174,7 @@ Summary style: lead with the outcome in one or two sentences, add a few bullets 
 | Add an agent protocol keyword | Parse it in `engine.finalize`/`collaborate` and document it in `work_system()` |
 | Add an approval type | Create it in `engine`, handle it in `server.decide`, add an icon and labels in `Approvals.jsx` `TYPE` |
 | Add a connector capability | A heartbeat flag in `server.heartbeat`, a handler in the connector loop, a `/connector/<x>` endpoint in `ext.py`, a status field on the connector doc, UI in `Brain.jsx` or `Connectors.jsx` |
+| Give agents a new "sense" | Add the context producer (like `browser.snapshots_for`) to `engine.build_prompt` and describe it in `work_system()` |
 | Add a page | `pages/X.jsx` (default export) → route in `App.js` → entry in `Layout.jsx` NAV → `PageHeader` with an explanation and an `Empty` state |
 
 ---

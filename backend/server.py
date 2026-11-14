@@ -107,6 +107,7 @@ class ProjectPatch(BaseModel):
     repo_url: Optional[str] = None
     autopilot: Optional[bool] = None
     auto_pr: Optional[bool] = None
+    preview_url: Optional[str] = None
 
 
 class TaskIn(BaseModel):
@@ -829,6 +830,8 @@ async def connector_result(body: ResultIn):
 app.include_router(api)
 from ext import router as ext_router  # noqa: E402
 app.include_router(ext_router)
+from browser import router as browser_router  # noqa: E402
+app.include_router(browser_router)
 app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
                    allow_methods=["*"], allow_headers=["*"])
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')

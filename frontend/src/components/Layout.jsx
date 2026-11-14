@@ -1,5 +1,5 @@
 import { NavLink, Outlet, useLocation } from "react-router-dom";
-import { LayoutGrid, FolderKanban, Columns3, MessagesSquare, Users, Gauge, Inbox, Activity, PlugZap, Settings, Sparkles, Brain, FolderOpen, KeyRound, Crown } from "lucide-react";
+import { LayoutGrid, FolderKanban, Columns3, MessagesSquare, Users, Gauge, Inbox, Activity, PlugZap, Settings, Sparkles, Brain, FolderOpen, KeyRound, Crown, Globe } from "lucide-react";
 import { usePoll } from "../lib/api";
 import { useStore } from "../lib/store";
 import { StatusDot } from "./common";
@@ -12,6 +12,7 @@ const NAV = [
   { to: "/agents", icon: Users, label: "AI Team" },
   { to: "/brain", icon: Brain, label: "Shared Brain" },
   { to: "/files", icon: FolderOpen, label: "Files" },
+  { to: "/browser", icon: Globe, label: "Agent Browser" },
   { to: "/approvals", icon: Inbox, label: "Approvals", badge: true },
   { to: "/usage", icon: Gauge, label: "Usage & Quotas" },
   { to: "/activity", icon: Activity, label: "Activity Log" },

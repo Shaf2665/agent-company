@@ -18,6 +18,7 @@ import SettingsPage from "./pages/Settings";
 import Brain from "./pages/Brain";
 import Files from "./pages/Files";
 import Providers from "./pages/Providers";
+import Browser from "./pages/Browser";
 
 function Gate() {
   const { ws, meta } = useStore();
@@ -41,6 +42,7 @@ function Gate() {
         <Route path="brain" element={<Brain />} />
         <Route path="files" element={<Files />} />
         <Route path="providers" element={<Providers />} />
+        <Route path="browser" element={<Browser />} />
         <Route path="*" element={<Navigate to="/" />} />
       </Route>
     </Routes>

@@ -252,6 +252,8 @@ def work_system(agent, comp, is_ceo=False):
             "'MEMORY: <fact>' saves a durable fact/decision to the team's shared project memory; "
             "'ASK @Name: <question>' asks a teammate, whose answer is shared with the whole team. "
             "Follow the shared SKILLS and use the shared PLUGINS/MCP tools listed in context. "
+            "Any live URL in your task is opened in the team's Agent Browser for you; its LIVE PREVIEW (structure, text, colors, fonts) is in your context. "
+            "Files you output are saved to the project drive, so HTML/CSS you write can be previewed live by the owner. "
             "Only if a decision truly needs the human owner (budget, credentials, scope change, irreversible action), "
             "reply with a single line starting with 'ESCALATE:' followed by your question.")
 
@@ -300,6 +302,10 @@ async def shared_context(project_id, agent=None):
 async def build_prompt(task, project, mode, agent=None):
     stage = stages_for(project)[project["stage_index"]]
     shared = await shared_context(project["id"], agent)
+    if mode == "work":
+        from browser import snapshots_for
+        live = await snapshots_for(task, project)
+        shared += f"\n\n{live}" if live else ""
     team = ", ".join(f"@{a['name']} ({ROLES[a['role']]['label']})" for a in await db.agents.find({}, {"_id": 0, "name": 1, "role": 1}).to_list(50))
     docs = project.get("docs", [])[-6:]
     ctx = "\n\n".join(f"### {d['title']} (by {d['by']})\n{d['content'][:700]}" for d in docs) or "(none yet)"
@@ -381,6 +387,11 @@ async def finalize(task_id, agent_id, mode, out):
             safe = re.sub(r"[^a-z0-9]+", "-", task["title"].lower()).strip("-")[:60] or "deliverable"
             await storage.save_file(db, pid, f"/deliverables/{task['stage_key']}", f"{safe}.md", out.encode(), "text/markdown",
                                     agent["name"], f"{agent['name']}: {task['title']}", uid, iso)
+            code = {k: v for k, v in github.extract_files(out, "").items() if k}
+            for path, content in list(code.items())[:15]:
+                folder, name = ("/" + path.rsplit("/", 1)[0], path.rsplit("/", 1)[1]) if "/" in path else ("/", path)
+                ctype = "text/html" if name.endswith((".html", ".htm")) else "text/css" if name.endswith(".css") else "text/plain"
+                await storage.save_file(db, pid, folder, name, content.encode(), ctype, agent["name"], f"{agent['name']}: {path} ({task['title'][:50]})", uid, iso)
         except Exception:
             log.exception("deliverable save failed")
         tail = " Sending to peer review." if needs_review else ""
