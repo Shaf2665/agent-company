@@ -23,6 +23,8 @@ load_dotenv(ROOT_DIR / '.env')
 
 import engine  # noqa: E402
 import cli  # noqa: E402
+import memory  # noqa: E402
+import loop  # noqa: E402
 import github  # noqa: E402
 import storage as store  # noqa: E402
 from engine import iso, uid, now, parse, activity, post_message, project_channel  # noqa: E402
@@ -46,11 +48,13 @@ INDEXES = {
     "usage_events": [IndexModel([("agent_id", ASCENDING), ("day", ASCENDING)], name="agent_day")],
     "connectors": [IndexModel([("token", ASCENDING)], name="token", unique=True)],
     "connector_jobs": [IndexModel([("connector_id", ASCENDING), ("status", ASCENDING)], name="conn_status")],
-    "resources": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("project_id", ASCENDING), ("kind", ASCENDING)], name="proj_kind")],
+    "resources": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("project_id", ASCENDING), ("kind", ASCENDING)], name="proj_kind"),
+                  IndexModel([("content", "text"), ("name", "text")], name="text")],
     "files": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("project_id", ASCENDING), ("folder", ASCENDING)], name="proj_folder")],
     "commits": [IndexModel([("project_id", ASCENDING), ("created_at", DESCENDING)], name="proj_time")],
     "providers": [IndexModel([("id", ASCENDING)], name="id", unique=True)],
     "cli_usage": [IndexModel([("vendor", ASCENDING)], name="vendor", unique=True)],
+    "requirements": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("project_id", ASCENDING), ("status", ASCENDING)], name="proj_status")],
 }
 
 
@@ -101,6 +105,9 @@ class ProjectIn(BaseModel):
     lifecycle: str = "sdlc"
     repo_url: Optional[str] = ""
     autopilot: bool = True
+    mode: Optional[str] = None  # "requirements" = CEO -> project manager -> team loop; omitted = the staged flow
+    pm_id: Optional[str] = None
+    team_ids: Optional[List[str]] = None
 
 
 class ProjectPatch(BaseModel):
@@ -110,6 +117,15 @@ class ProjectPatch(BaseModel):
     autopilot: Optional[bool] = None
     auto_pr: Optional[bool] = None
     preview_url: Optional[str] = None
+    mode: Optional[str] = None  # only "requirements": a staged project can be switched, never back
+    pm_id: Optional[str] = None
+    team_ids: Optional[List[str]] = None
+
+
+class RequirementIn(BaseModel):
+    project_id: str
+    title: str
+    brief: str = ""
 
 
 class TaskIn(BaseModel):
@@ -196,8 +212,9 @@ async def reset_workspace(body: ResetIn):
     if body.confirm != "RESET":
         raise HTTPException(400, "Type RESET to confirm")
     for c in ["workspace", "agents", "projects", "tasks", "channels", "messages", "approvals", "activity",
-              "usage_events", "connectors", "connector_jobs", "resources", "files", "commits", "providers", "cli_usage"]:
+              "usage_events", "connectors", "connector_jobs", "resources", "files", "commits", "providers", "cli_usage", "requirements"]:
         await db[c].delete_many({})
+    memory.invalidate()
     engine.running.clear()
     return {"ok": True}
 
@@ -230,14 +247,37 @@ async def make_agent(a: AgentIn):
     return doc
 
 
+async def default_manager():
+    """A project manager that is not the CEO if there is one, else the CEO."""
+    ceo = await engine.ceo()
+    pms = await db.agents.find({"role": "pm", "enabled": {"$ne": False}}, P).sort("created_at", 1).to_list(50)
+    pick = next((a for a in pms if not ceo or a["id"] != ceo["id"]), None) or ceo or (pms[0] if pms else None)
+    return pick["id"] if pick else None
+
+
+async def team_fields(pm_id, team_ids):
+    """Manager and team for a requirements project: only real agents, and the manager is always on the team."""
+    known = {a["id"] async for a in db.agents.find({}, {"_id": 0, "id": 1})}
+    pm = pm_id if pm_id in known else await default_manager()
+    team = [x for x in dict.fromkeys(([pm] if pm else []) + list(team_ids or [])) if x in known]
+    return {"pm_id": pm, "team_ids": team}
+
+
 async def make_project(p: ProjectIn):
+    loop_mode = p.mode == "requirements"
     doc = {"id": uid(), "name": p.name, "description": p.description, "lifecycle": p.lifecycle, "repo_url": p.repo_url or "",
-           "autopilot": p.autopilot, "status": "active", "stage_index": 0, "docs": [], "planning": True, "created_at": iso()}
+           "autopilot": p.autopilot, "status": "active", "stage_index": 0, "docs": [], "planning": not loop_mode, "created_at": iso(),
+           "mode": "requirements" if loop_mode else "stages", **(await team_fields(p.pm_id, p.team_ids) if loop_mode else {})}
     await db.projects.insert_one(doc)
     slug = re.sub(r"[^a-z0-9]+", "-", p.name.lower()).strip("-")[:30] or "project"
     await db.channels.insert_one({"id": uid(), "name": slug, "kind": "project", "project_id": doc["id"], "created_at": iso()})
-    await activity("project", f"Project \"{p.name}\" created ({p.lifecycle.upper()})", None, doc["id"])
-    asyncio.create_task(engine.start_stage(doc["id"], 0))
+    await activity("project", f"Project \"{p.name}\" created ({'requirement loop' if loop_mode else p.lifecycle.upper()})", None, doc["id"])
+    if loop_mode:  # the description is the first requirement, already confirmed by whoever created the project
+        if p.description.strip():
+            first = await loop.create_requirement(doc["id"], p.name, p.description)
+            await loop.confirm(first["id"])
+    else:
+        asyncio.create_task(engine.start_stage(doc["id"], 0))
     doc.pop("_id", None)
     return doc
 
@@ -305,9 +345,15 @@ async def overview():
         p["task_total"], p["task_done"] = len(pt), len([t for t in pt if t["status"] == "done"])
         p["stage_name"] = stages_for(p)[p["stage_index"]]["name"]
         p["stage_count"] = len(stages_for(p))
+    recs = recommendations(agents, tasks, approvals, projects)
+    drafts = await db.requirements.count_documents({"status": "draft"})
+    if drafts:
+        recs.insert(0, {"kind": "approval", "text": f"{drafts} requirement(s) from your CEO are waiting for you to confirm", "link": "/ceo"})
+    for r in await db.requirements.find({"status": "active", "waiting": {"$nin": [None, ""]}}, P).to_list(5):
+        recs.append({"kind": "blocked", "text": f"\"{r['title']}\" is waiting: {r['waiting']}", "link": f"/projects/{r['project_id']}"})
     return {"agents": agents, "tasks_by_status": by_status, "approvals": approvals, "projects": projects,
             "tokens_today": tok[0]["t"] if tok else 0, "running": len(engine.running),
-            "recommendations": recommendations(agents, tasks, approvals, projects)}
+            "recommendations": recs[:7]}
 
 
 # ---------- agents ----------
@@ -432,6 +478,17 @@ async def get_project(pid: str):
 @api.patch("/projects/{pid}")
 async def patch_project(pid: str, body: ProjectPatch):
     upd = {k: v for k, v in body.model_dump().items() if v is not None}
+    cur = await db.projects.find_one({"id": pid}, P)
+    if not cur:
+        raise HTTPException(404, "Project not found")
+    if upd.pop("mode", None) == "requirements" and cur.get("mode") != "requirements":
+        # one-way switch from the staged flow: stage gates no longer apply
+        upd.update(mode="requirements", planning=False)
+        await db.approvals.update_many({"project_id": pid, "status": "pending", "type": {"$in": ["stage_gate", "complete"]}},
+                                       {"$set": {"status": "rejected", "note": "Project switched to the requirement loop", "decided_at": iso()}})
+        await activity("project", "Project switched to the requirement loop (no more stage gates)", None, pid)
+    if (upd.get("mode") or cur.get("mode")) == "requirements" and ({"mode", "pm_id", "team_ids"} & set(upd)):
+        upd.update(await team_fields(upd.get("pm_id") or cur.get("pm_id"), upd.get("team_ids") if "team_ids" in upd else cur.get("team_ids")))
     if upd:
         await db.projects.update_one({"id": pid}, {"$set": upd})
     if "autopilot" in upd:
@@ -443,6 +500,7 @@ async def patch_project(pid: str, body: ProjectPatch):
 async def delete_project(pid: str):
     for c in ["tasks", "approvals"]:
         await db[c].delete_many({"project_id": pid})
+    await db.requirements.update_many({"project_id": pid, "status": {"$in": list(loop.OPEN)}}, {"$set": {"status": "cancelled", "finished_at": iso()}})
     await db.channels.delete_many({"project_id": pid})
     await db.projects.delete_one({"id": pid})
     return {"ok": True}
@@ -481,12 +539,27 @@ async def list_tasks(project_id: Optional[str] = None):
     return await db.tasks.find(q, P).sort("created_at", -1).to_list(1000)
 
 
+async def requirement_fields(project):
+    """In a requirements project a task added outside the loop joins the active requirement's current round, so it is
+    summarised to the manager like every other task. Returns None for staged projects."""
+    if project.get("mode") != "requirements":
+        return None
+    r = await db.requirements.find_one({"project_id": project["id"], "status": "active"}, P)
+    if not r:
+        raise HTTPException(400, "This project has no active requirement. Tell the CEO what you need in the CEO chat first.")
+    return {"requirement_id": r["id"], "round": max(1, r["round"])}
+
+
 @api.post("/tasks")
 async def create_task(t: TaskIn):
     p = await db.projects.find_one({"id": t.project_id}, P)
     if not p:
         raise HTTPException(404, "Project not found")
-    doc = await engine.create_task(t.project_id, stages_for(p)[p["stage_index"]]["key"], t.title, t.description, t.role, t.priority, "owner")
+    join = await requirement_fields(p)
+    doc = await engine.create_task(t.project_id, "requirement" if join else stages_for(p)[p["stage_index"]]["key"], t.title, t.description, t.role, t.priority, "owner")
+    if join:
+        await db.tasks.update_one({"id": doc["id"]}, {"$set": join})
+        doc.update(join)
     await activity("task", f"Owner created task \"{t.title}\"", None, t.project_id)
     return doc
 
@@ -507,6 +580,9 @@ async def patch_task(tid: str, body: TaskPatch):
     if tid in engine.running:
         raise HTTPException(409, "An agent is working on this task right now")
     upd, push = {}, None
+    team = engine.team_of(await db.projects.find_one({"id": t["project_id"]}, {"_id": 0, "mode": 1, "team_ids": 1}))
+    if body.assignee_id and team and body.assignee_id not in team:
+        raise HTTPException(400, "That agent is not on this project's team. Add them on the project page first.")
     if body.assignee_id:
         upd.update({"assignee_id": body.assignee_id, "status": "assigned", "assign_reason": "assigned by owner"})
     if body.status:
@@ -582,6 +658,61 @@ def sse(obj):
     return f"data: {json.dumps(obj)}\n\n"
 
 
+async def ceo_chat_prompt(team):
+    projects = await db.projects.find({"status": "active"}, {"_id": 0, "docs": 0}).sort("created_at", 1).to_list(100)
+    names = {a["id"]: a["name"] for a in await db.agents.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(200)}
+    lines = []
+    for p in projects:
+        if p.get("mode") == "requirements":
+            cur = await db.requirements.find_one({"project_id": p["id"], "status": {"$in": ["active", "review"]}}, {"_id": 0, "title": 1, "status": 1, "round": 1})
+            state = f"working on \"{cur['title']}\" ({cur['status']}, round {cur['round']})" if cur else "idle"
+            lines.append(f"- {p['name']} (open for requirements; manager {names.get(p.get('pm_id'), 'none')}; {state}): {p['description'][:200]}")
+        else:
+            lines.append(f"- {p['name']} (staged project, NOT open for requirements until the owner switches it on its project page): {p['description'][:120]}")
+    return ("\nYou are talking privately with the owner. You are their general assistant as well as their CEO: answer any question fully "
+            "and naturally, like a capable chat assistant, using Markdown where it helps. No length limit, but do not pad.\n\n"
+            "COMPANY PROJECTS:\n" + ("\n".join(lines) or "(none yet)") + f"\n\nAGENTS: {team}\n\n"
+            "When the owner wants work done:\n"
+            "1. If something important is unclear, ask short follow-up questions first.\n"
+            "2. When it is clear, write the requirement back in a few lines so they can confirm it, and end your message with exactly:\n"
+            "REQUIREMENT: <short title> | <exact name of a project that is open for requirements>\n"
+            "BRIEF: <everything that project's manager needs: the goal, the scope, what done means>\n"
+            "3. If no open project fits, propose a new project instead, ending with exactly:\n"
+            "NEW PROJECT: <project name> | <name of an existing agent who should manage it>\n"
+            "BRIEF: <what the project is for and its first requirement>\n"
+            "Use at most one of these per message. Work starts only after the owner presses Confirm (or approves the new project), "
+            "so never say that work has started. Do not write TASK: or ASSIGN: lines in this chat.")
+
+
+async def ceo_chat_actions(cid, text, owner_text):
+    """Turns the CEO's REQUIREMENT / NEW PROJECT line into a draft requirement or a project proposal. Neither starts any work."""
+    ask = loop.parse_ceo_reply(text)
+    if ask.get("error"):
+        return {"route_error": ask["error"]}
+    brief = ask.get("brief") or owner_text[:6000]
+    if ask.get("kind") == "requirement":
+        name = ask["target"]
+        p = await db.projects.find_one({"name": {"$regex": f"^{re.escape(name)}$", "$options": "i"}, "mode": "requirements", "status": "active"}, P)
+        if not p:
+            return {"route_error": f"There is no project called \"{name}\" that is open for requirements."}
+        # a new summary replaces the draft the owner did not confirm
+        await db.requirements.update_many({"status": "draft", "source": cid}, {"$set": {"status": "cancelled", "finished_at": iso()}})
+        r = await loop.create_requirement(p["id"], ask["title"], brief, "draft", source=cid)
+        return {"requirement_id": r["id"]}
+    if ask.get("kind") == "project":
+        name, who = ask["title"][:80], ask["target"]
+        pm = await db.agents.find_one({"name": {"$regex": f"^{re.escape(who)}$", "$options": "i"}}, P)
+        await db.approvals.update_many({"type": "project_proposal", "status": "pending", "source": cid},
+                                       {"$set": {"status": "rejected", "note": "Replaced by a newer proposal", "decided_at": iso()}})
+        aid = uid()
+        await db.approvals.insert_one({"id": aid, "type": "project_proposal", "project_id": None, "source": cid, "title": f"Create project \"{name}\"",
+                                       "detail": brief[:3000], "proposal": {"name": name, "brief": brief, "pm_id": pm["id"] if pm else None,
+                                                                            "pm_name": pm["name"] if pm else None},
+                                       "requested_by": None, "status": "pending", "created_at": iso()})
+        return {"approval_id": aid}
+    return {}
+
+
 @api.post("/channels/{cid}/send")
 async def send_message(cid: str, body: SendIn):
     ch = await db.channels.find_one({"id": cid}, P)
@@ -614,12 +745,19 @@ async def send_message(cid: str, body: SendIn):
                    + "; ".join(f"{t['title']} [{t['status']}]" for t in open_t))
         ws = await db.workspace.find_one({"id": "main"}, P) or {}
         is_ceo = ws.get("ceo_id") == agent["id"]
-        shared = await engine.shared_context(project["id"], agent) if project else ""
+        ceo_chat = is_ceo and ch["kind"] == "dm"  # the owner's private chat with the CEO
+        if ceo_chat:
+            project = None  # this chat is about the whole company; work starts only through a confirmed requirement
+            hist = await channel_messages(cid, 30)
+            transcript = "\n".join(f"{'Owner' if m['sender_type'] == 'user' else names.get(m['sender_id'], 'System')}: {m['text'][:2000]}" for m in hist)
+        shared = await engine.shared_context(project["id"] if project else None, agent, body.text) if project or ceo_chat else ""
         system = (await engine.system_for(agent)) + f"\n\n{shared}\n" + (
             "\nAs CEO you may delegate directly with lines 'ASSIGN: <title> | <role> | <AgentName>'." if is_ceo else "") + (
             f"\nYou are chatting with the owner in #{ch['name']}. Team: {team}. {ctx}\n"
             "Reply conversationally and briefly (under 150 words). If the owner asks for new work, add lines exactly like "
             "'TASK: <title> | <role>' (roles: pm, architect, developer, tester, reviewer, devops) and they will be created automatically.")
+        if ceo_chat:
+            system = (await engine.system_for(agent)) + f"\n\n{shared}\n" + await ceo_chat_prompt(team)
         prompt = f"Conversation so far:\n{transcript}\n\nReply as {agent['name']}."
         buf = []
         try:
@@ -637,16 +775,31 @@ async def send_message(cid: str, body: SendIn):
         except Exception as e:
             buf.append(f"(I couldn't respond: {str(e)[:120]})")
         text = "".join(buf).strip()
-        created = []
+        created, meta = [], {}
+        if ceo_chat:
+            meta = await ceo_chat_actions(cid, text, body.text)
+        join = None
+        if project and project.get("mode") == "requirements" and ch["kind"] != "project":
+            project = None  # only the project's own channel may add tasks to its requirement; elsewhere work starts with the CEO
+        if project and project.get("mode") == "requirements":
+            try:
+                join = await requirement_fields(project)
+            except HTTPException:
+                project = None  # no active requirement: chat lines cannot start work here
         if project:
             for title, role in re.findall(r"TASK:\s*(.+?)\s*\|\s*(\w+)", text):
-                t = await engine.create_task(project["id"], stages_for(project)[project["stage_index"]]["key"], title,
+                t = await engine.create_task(project["id"], "requirement" if join else stages_for(project)[project["stage_index"]]["key"], title,
                                              f"Requested by owner in chat: {body.text[:300]}", role if role in ROLES else "developer", 3, agent["id"])
+                if join:
+                    await db.tasks.update_one({"id": t["id"]}, {"$set": join})
                 created.append(t["title"])
             for title, role, who in re.findall(r"ASSIGN:\s*(.+?)\s*\|\s*(\w+)\s*\|\s*@?([\w-]+)", text):
                 target = await db.agents.find_one({"name": {"$regex": f"^{re.escape(who)}$", "$options": "i"}}, P)
-                t = await engine.create_task(project["id"], stages_for(project)[project["stage_index"]]["key"], title,
+                t = await engine.create_task(project["id"], "requirement" if join else stages_for(project)[project["stage_index"]]["key"], title,
                                              f"Delegated by {agent['name']}: {body.text[:300]}", role if role in ROLES else "developer", 3, agent["id"])
+                if join:
+                    await db.tasks.update_one({"id": t["id"]}, {"$set": join})
+                    target = target if target and target["id"] in (engine.team_of(project) or [target["id"]]) else None
                 if target:
                     await db.tasks.update_one({"id": t["id"]}, {"$set": {"status": "assigned", "assignee_id": target["id"], "assign_reason": f"delegated by {agent['name']}"}})
                 created.append(f"{title} → {who}")
@@ -654,11 +807,62 @@ async def send_message(cid: str, body: SendIn):
                 await engine.add_memory(project["id"], fact, agent["name"])
             if created:
                 await activity("task", f"{agent['name']} created {len(created)} task(s) from chat", agent["id"], project["id"])
-        msg = await post_message(cid, "agent", agent["id"], text, {"created_tasks": created})
+        msg = await post_message(cid, "agent", agent["id"], text, {"created_tasks": created, **meta})
         await engine.record_usage(agent, engine.est_tokens(system, prompt, text), agent.get("model"), "chat")
         yield sse({"type": "done", "message": msg})
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ---------- requirements (owner -> CEO -> project manager -> team) ----------
+@api.get("/requirements")
+async def list_requirements(project_id: Optional[str] = None, status: Optional[str] = None):
+    q = {k: v for k, v in {"project_id": project_id, "status": status}.items() if v}
+    reqs = await db.requirements.find(q, P).sort("created_at", -1).to_list(200)
+    names = {p["id"]: p["name"] for p in await db.projects.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(500)}
+    for r in reqs:
+        tasks = await db.tasks.find({"requirement_id": r["id"]}, P).sort("created_at", 1).to_list(200)
+        r["tasks"] = [{"id": t["id"], "title": t["title"], "status": t["status"], "role": t["role"], "round": t.get("round", 1),
+                       "assignee_id": t.get("assignee_id") or t.get("author_id"),
+                       "summary": loop.summary_of(t) if t["status"] in ("done", "failed") else ""} for t in tasks]
+        r["total"], r["done"] = len(tasks), len([t for t in tasks if t["status"] == "done"])
+        r["project_name"] = names.get(r["project_id"], "")
+    return reqs
+
+
+@api.post("/requirements")
+async def add_requirement(body: RequirementIn):
+    """The owner writes a requirement directly on a project page: it needs no further confirmation."""
+    p = await db.projects.find_one({"id": body.project_id}, P)
+    if not p or p.get("mode") != "requirements":
+        raise HTTPException(400, "Requirements can only be added to a project that uses the requirement loop")
+    if not body.title.strip():
+        raise HTTPException(400, "Give the requirement a title")
+    r = await loop.create_requirement(p["id"], body.title, body.brief or body.title)
+    return await loop.confirm(r["id"])
+
+
+@api.post("/requirements/{rid}/confirm")
+async def confirm_requirement(rid: str):
+    r = await loop.confirm(rid)
+    if not r:
+        raise HTTPException(404, "Requirement not found")
+    return r
+
+
+@api.post("/requirements/{rid}/cancel")
+async def cancel_requirement(rid: str):
+    r = await loop.cancel(rid)
+    if not r:
+        raise HTTPException(404, "Requirement not found or already finished")
+    return r
+
+
+@api.get("/ceo/channel")
+async def ceo_channel():
+    c = await engine.ceo()
+    ch = await db.channels.find_one({"kind": "dm", "agent_id": c["id"]}, P) if c else None
+    return {"agent": c, "channel_id": ch["id"] if ch else None}
 
 
 # ---------- approvals ----------
@@ -674,6 +878,8 @@ async def decide(apid: str, body: DecideIn):
     if not ap:
         raise HTTPException(404, "Approval not found or already decided")
     approved = body.decision == "approve"
+    if ap["type"] == "requirement_done" and not approved and not body.note.strip():
+        raise HTTPException(400, "Say what should change, so the project manager knows what to plan")
     if ap["type"] == "merge":
         task = await db.tasks.find_one({"id": ap["task_id"]}, P) or {}
         proj = await db.projects.find_one({"id": ap["project_id"]}, {"_id": 0, "repo_url": 1}) or {}
@@ -686,10 +892,32 @@ async def decide(apid: str, body: DecideIn):
                 await db.tasks.update_one({"id": ap["task_id"]}, {"$set": {"pr_state": "closed"}})
         except Exception as e:
             raise HTTPException(400, str(e)[:250])
-        if not approved and body.note:
+        if not approved and body.note and task.get("requirement_id"):  # rework stays inside the requirement: its manager plans it
+            why = f"Pull request #{ap['pr_number']} for \"{task.get('title', '')}\" was declined: {body.note}"
+            if not await loop.request_changes(task["requirement_id"], why):
+                # that requirement is already closed: the owner's feedback becomes a new one (it is their own request)
+                again = await loop.create_requirement(ap["project_id"], f"Rework: {task.get('title', '')[:120]}", why)
+                await loop.confirm(again["id"])
+        elif not approved and body.note:
             await engine.create_task(ap["project_id"], task.get("stage_key", "development"), f"Rework after closed PR: {task.get('title', '')[:100]}",
                                      f"The owner closed PR #{ap['pr_number']}. Feedback: {body.note}", task.get("role", "developer"), 3, "owner")
     await db.approvals.update_one({"id": apid}, {"$set": {"status": "approved" if approved else "rejected", "note": body.note, "decided_at": iso()}})
+    if ap["type"] == "requirement_done":
+        if approved:
+            await db.requirements.update_one({"id": ap["requirement_id"], "status": "review"}, {"$set": {"status": "done", "finished_at": iso()}})
+        else:
+            await loop.request_changes(ap["requirement_id"], body.note)
+    if ap["type"] == "project_proposal":
+        prop, general = ap.get("proposal") or {}, ap.get("source")
+        if approved:
+            made = await make_project(ProjectIn(name=prop.get("name") or "New project", description=prop.get("brief") or "", mode="requirements", pm_id=prop.get("pm_id")))
+            await db.approvals.update_one({"id": apid}, {"$set": {"project_id": made["id"]}})
+            pm = await db.agents.find_one({"id": made.get("pm_id")}, {"_id": 0, "name": 1}) or {}
+            await post_message(general, "system", None, f"Project **{made['name']}** is created. {pm.get('name', 'The CEO')} is its project manager and has the first requirement.")
+        else:
+            await post_message(general, "system", None, f"You declined the proposal \"{prop.get('name')}\"." + (f" Note: {body.note}" if body.note else ""))
+        await activity("decision", f"Owner {'approved' if approved else 'declined'}: {ap['title']}")
+        return {"ok": True}
     p = await db.projects.find_one({"id": ap["project_id"]}, P)
     ch = await project_channel(ap["project_id"])
     if ap["type"] == "stage_gate":
@@ -827,8 +1055,8 @@ async def poll(body: PollIn):
                                                       {"$set": {"status": "running", "picked_at": iso()}},
                                                       projection=P, sort=[("created_at", 1)])
     if job and job.get("project_id"):
-        from ext import bundle_files
-        res = await db.resources.find({"$or": [{"project_id": None}, {"project_id": job["project_id"]}]}, P).to_list(500)
+        from ext import bundle_files, bundle_query
+        res = await db.resources.find(bundle_query(job["project_id"]), {"_id": 0, "embedding": 0}).to_list(5000)
         job["bundle"] = bundle_files(res)
         p = await db.projects.find_one({"id": job["project_id"]}, {"_id": 0, "folders": 1}) or {}
         locked = [f["path"] for f in p.get("folders", []) if f.get("agent_ids") and job["agent_id"] not in f["agent_ids"]]
@@ -886,7 +1114,10 @@ async def connector_result(body: ResultIn):
     elif body.ok:
         await engine.finalize(job["task_id"], agent["id"], job["mode"], body.output)
     else:
-        await db.tasks.update_one({"id": job["task_id"]}, {"$set": {"status": "review" if job["mode"] == "review" else "backlog", "assignee_id": None},
+        failing = await db.tasks.find_one({"id": job["task_id"]}, {"_id": 0, "requirement_id": 1, "checkpoints": 1}) or {}
+        errors = sum(c["kind"] == "error" for c in failing.get("checkpoints", [])) + 1
+        gave_up = failing.get("requirement_id") and errors >= 3  # same rule as for agents the backend runs itself
+        await db.tasks.update_one({"id": job["task_id"]}, {"$set": {"status": "failed" if gave_up else "review" if job["mode"] == "review" else "backlog", "assignee_id": None},
                                                            "$push": {"checkpoints": {"at": iso(), "kind": "error", "by": agent["name"], "text": body.output[:500]}}})
     return {"ok": True}
 
@@ -910,6 +1141,7 @@ async def startup():
     except Exception as e:
         logging.getLogger(__name__).error("storage init failed: %s", e)
     app.state.loop_task = asyncio.create_task(engine.loop())
+    app.state.memory_task = asyncio.create_task(memory.backfill(db))  # defaults and embeddings for memories that lack them
 
 
 @app.on_event("shutdown")

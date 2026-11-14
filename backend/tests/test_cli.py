@@ -69,7 +69,8 @@ def test_parse_ignores_noise(vendor):
 
 def test_build_commands():
     assert cli.build("claude_code", "claude", "haiku", "hi") == (
-        ["claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan", "--model", "haiku"], "hi")
+        ["claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan", "--setting-sources", "project",
+         "--strict-mcp-config", "--disable-slash-commands", "--model", "haiku"], "hi")
     assert cli.build("codex", "codex", None, "hi") == (
         ["codex", "exec", "--json", "--skip-git-repo-check", "-s", "read-only", "-"], "hi")
     assert cli.build("codex", "codex", "gpt-6-luna", "hi")[0][-3:] == ["-m", "gpt-6-luna", "-"]

@@ -9,11 +9,13 @@ The architecture, design system and contribution workflow are described in [`des
 ## Features at a glance
 | Area | What you get |
 |---|---|
-| **Projects** | Guided SDLC (10 stages) and ADLC (8 stages) lifecycles. Tasks are planned automatically, and each stage needs your approval to move on. |
+| **CEO chat** | Talk to your CEO like a chat assistant. Say what you need: it asks what is unclear, writes the requirement back for you to confirm, and hands it to the right project's manager. If no project fits, it proposes a new one for your approval. |
+| **Projects** | Each project has a project manager and a team. The manager breaks a requirement into tasks for the team, reads their one-line summaries when a round finishes, and assigns again until it is done. You approve once, at the end. (Projects created through the API without `mode` keep the older staged flow with an approval at every stage.) |
 | **Orchestrator** | Assigns work by role, model strength, remaining quota and workload. Runs up to 3 tasks in parallel, peer-reviews every coding task, and never duplicates work. |
 | **Quotas & cooldown** | Tracks each agent's subscription usage. An agent that hits its limit cools down automatically and its work is handed to a teammate without losing progress. |
 | **Team Chat** | Slack-style channels, project rooms and DMs with streaming replies. Asking for work creates tasks. |
 | **AI CEO** | Appoint any agent as CEO to plan, delegate, resolve escalations and write status reports. |
+| **Memory** | No limit, searchable by meaning and keyword. Each agent gets the pinned memories plus the ones most relevant to its task, leaves a one-line record of every finished task, and can recall older work from any project. An **About me** tab lets you paste what ChatGPT or Claude remembers about you, for your CEO only. |
 | **Shared Brain** | Company-wide or per-project memory, skills, plugins and MCP servers shared by all agents. It imports from and pushes to every CLI's own config, with live sync, a preview before each push and undo. |
 | **Files** | Shared project drive (Emergent Object Storage). Agents can be assigned folders. Files keep versions and a shared change history, and files changed on your machine sync back. |
 | **Git** | Shows repo branches and commits. Approved coding tasks get their own branch and pull request, which you merge from the Approvals inbox. |
@@ -72,7 +74,7 @@ Every backend route lives under `/api` (for example `http://localhost:8001/api/w
 ## 4. First run
 1. Open the app. The **onboarding wizard** asks for a company name, then for your **CEO**: a name, one of the coding agents found on this machine, and a model. **Test connection** sends one small message to confirm the CLI is signed in and shows its current usage limits.
 2. Describe your first project and click **Launch company**, or choose **Skip for now** and start a project later. The CEO plans the first stage and starts working with Autopilot on. While the CEO is your only agent, coding tasks finish without peer review; hire more agents in **AI Team** to turn it on.
-3. Watch progress on **Overview**, **Task Board** and **Team Chat**. Approve stages, pull requests and escalations in **Approvals**.
+3. Open **CEO** to talk to your CEO and give it new requirements. Hire more agents in **AI Team**, then add them to a project's team on the project page. Watch progress on **Overview** and **Task Board**; approve finished requirements, pull requests and escalations in **Approvals** or straight from the CEO chat.
 
 Agents on a subscription CLI answer with text and never edit files on your disk. **Usage & Quotas** shows each subscription: Claude Code and Codex report their real limit windows; Copilot requests are counted against the plan you pick; Antigravity and Cursor show tokens against an estimated limit, which never pauses the agent.
 
@@ -126,6 +128,7 @@ design.md  architecture, design system and the build/improve workflow
 |---|---|
 | Wizard says a coding agent is "Not found on this machine" | Install it, sign in once in a terminal, restart the backend from a new terminal so it sees the updated PATH, then press **Re-check** |
 | Cursor CLI crashes on Windows with "Application Control policy has blocked this file" | Windows Smart App Control is blocking Cursor's unsigned module; Cursor cannot run until that is resolved |
+| Memory search says "keyword-only" | The embedding model (about 100 MB) is downloaded on first use; the backend needs internet access once. Search still works by keyword meanwhile |
 | Agents never start | Check **Autopilot** is on for the project and at least one agent is *Available* (not in cooldown) |
 | "Budget exceeded" / LLM errors | Top up the Universal Key (Profile → Universal Key) or assign agents to your own provider |
 | Pull requests not created | Add `GITHUB_TOKEN`, set the project's GitHub URL (Project → Git), and make sure the repo has at least one commit |

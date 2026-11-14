@@ -1,7 +1,8 @@
-import { useRef, useState } from "react";
-import { Brain as BrainIcon, Plus, Trash2, Wand2, Puzzle, Server, Copy, RefreshCw, Download as Pull, Upload as Push, FileUp, Laptop, Eye, Undo2, Loader2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Brain as BrainIcon, Plus, Trash2, Wand2, Puzzle, Server, Copy, RefreshCw, Download as Pull, Upload as Push, FileUp, Laptop, Eye, Undo2, Loader2, Pin, Search, UserRound, X, ClipboardPaste } from "lucide-react";
 import { toast } from "sonner";
 import { api, timeAgo, usePoll } from "../lib/api";
+import { useStore } from "../lib/store";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Textarea } from "../components/ui/textarea";
@@ -12,7 +13,7 @@ import { Card, Empty, PageHeader } from "../components/common";
 import { Sel } from "./Agents";
 
 const KINDS = {
-  memory: { icon: BrainIcon, label: "Memory", help: "Facts and decisions every agent must know (e.g. \"We use PostgreSQL\", \"Brand color is teal\"). Agents also add to this automatically.", ph: "e.g. All APIs return JSON with snake_case keys" },
+  memory: { icon: BrainIcon, label: "Memory", help: "Everything the company knows, with no limit. Each agent gets the pinned memories plus the ones most relevant to its task, and can search the rest. Agents add facts and a one-line record of every finished task automatically.", ph: "e.g. All APIs return JSON with snake_case keys" },
   skill: { icon: Wand2, label: "Skills", help: "Reusable playbooks/instructions every agent follows — coding standards, review checklists, deployment steps.", ph: "Step-by-step instructions the agents should follow" },
   plugin: { icon: Puzzle, label: "Plugins", help: "Tools and services the team can use (e.g. Sentry, Stripe test mode, Figma). Described once, known by everyone.", ph: "What it does and how agents should use it" },
   mcp: { icon: Server, label: "MCP Servers", help: "Model Context Protocol servers. Configured once here — synced as .mcp.json / .cursor/mcp.json to every connected CLI agent.", ph: "What tools this server provides" },
@@ -160,26 +161,124 @@ function SyncPanel({ reload }) {
 function Item({ r, projects, reload }) {
   const toggle = async (enabled) => { await api.patch(`/resources/${r.id}`, { enabled }); reload(); };
   const del = async () => { await api.delete(`/resources/${r.id}`); reload(); };
+  const pin = async () => { await api.patch(`/resources/${r.id}`, { pinned: !r.pinned }); reload(); toast(r.pinned ? "Unpinned: agents still find it by search" : "Pinned: first in line for prompts and synced to your coding agents"); };
   const cfg = r.config || {};
   return (
     <Card className="p-4 flex gap-4 items-start" data-testid={`resource-${r.id}`}>
       <div className="flex-1 min-w-0">
-        {r.kind !== "memory" && <div className="text-sm text-slate-100 font-medium">{r.name}</div>}
+        {r.kind !== "memory" && r.kind !== "personal" && <div className="text-sm text-slate-100 font-medium">{r.name}</div>}
         <div className="text-sm text-slate-300 prose-out mt-0.5 line-clamp-6">{r.content}</div>
         {r.kind === "mcp" && <div className="text-[11px] font-mono text-slate-500 mt-1 truncate">{cfg.url || `${cfg.command} ${(cfg.args || []).join(" ")}`}</div>}
-        <div className="text-[11px] text-slate-500 mt-2 flex flex-wrap items-center gap-1.5">{r.source && <span className="px-1.5 py-0.5 rounded bg-violet-500/10 text-violet-300" data-testid={`resource-source-${r.id}`}>from {SRC[r.source] || r.source}</span>}{r.project_id ? projects[r.project_id] || "project" : "All projects"} · by {r.created_by} · v{r.version} · {timeAgo(r.updated_at)}</div>
+        <div className="text-[11px] text-slate-500 mt-2 flex flex-wrap items-center gap-1.5">{r.mtype === "task" && <span className="px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300" data-testid={`memory-task-tag-${r.id}`}>task record</span>}{r.source && <span className="px-1.5 py-0.5 rounded bg-violet-500/10 text-violet-300" data-testid={`resource-source-${r.id}`}>from {SRC[r.source] || r.source}</span>}{r.kind === "personal" ? "Only your CEO" : r.project_id ? projects[r.project_id] || "project" : "All projects"} · by {r.created_by} · v{r.version} · {timeAgo(r.updated_at)}</div>
       </div>
-      <Switch checked={r.enabled !== false} onCheckedChange={toggle} data-testid={`resource-toggle-${r.id}`} />
+      {r.kind === "memory" && <button aria-label={r.pinned ? "Unpin" : "Pin"} title={r.pinned ? "Pinned: first in line for prompts (the 8 newest pinned are always included) and synced to your coding agents" : "Pin: put first in line for prompts and sync to your coding agents"} onClick={pin} className={r.pinned ? "text-amber-300" : "text-slate-600 hover:text-slate-300"} data-testid={`memory-pin-${r.id}`}><Pin className="h-4 w-4" /></button>}
+      {r.kind !== "personal" && <Switch checked={r.enabled !== false} onCheckedChange={toggle} data-testid={`resource-toggle-${r.id}`} />}
       <button aria-label="Delete" onClick={del} className="text-slate-500 hover:text-rose-400" data-testid={`resource-delete-${r.id}`}><Trash2 className="h-4 w-4" /></button>
     </Card>
   );
 }
 
+function useDebounced(value, ms = 350) {
+  const [v, setV] = useState(value);
+  useEffect(() => { const t = setTimeout(() => setV(value), ms); return () => clearTimeout(t); }, [value, ms]);
+  return v;
+}
+
+function MemoryTab({ scope, pmap }) {
+  const [q, setQ] = useState("");
+  const [limit, setLimit] = useState(50);
+  const dq = useDebounced(q.trim());
+  const qs = new URLSearchParams({ limit, ...(dq ? { q: dq } : {}), ...(scope === "all" ? {} : { project_id: scope }) }).toString();
+  const [m, reload] = usePoll(`/memory?${qs}`, 5000);
+  const items = m?.items || [];
+  return (
+    <div className="grid xl:grid-cols-12 gap-5">
+      <div className="xl:col-span-5"><AddForm kind="memory" scope={scope} onDone={reload} /></div>
+      <div className="xl:col-span-7 space-y-2">
+        <div className="relative">
+          <Search className="h-4 w-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+          <Input data-testid="memory-search-input" placeholder="Search by meaning or keyword, e.g. which database do we use?" value={q} onChange={(e) => setQ(e.target.value)} className="pl-9 bg-white/[0.03] border-white/10" />
+        </div>
+        {m && <div className="text-[11px] font-mono text-slate-500 flex flex-wrap gap-x-3" data-testid="memory-count">
+          <span>{dq ? `${items.length} best matches of ${m.total}` : `${m.total} ${m.total === 1 ? "memory" : "memories"}`}</span>
+          {m.pinned_total > m.synced_cap && <span className="text-amber-300" data-testid="memory-sync-note">{m.synced_cap} of {m.pinned_total} pinned memories are synced to your coding agents (the newest)</span>}
+          {!m.semantic && <span className="text-amber-300" data-testid="memory-keyword-only">Search is keyword-only: the embedding model could not be loaded</span>}
+        </div>}
+        {m && !items.length && <Empty icon={BrainIcon} title={dq ? "Nothing matches" : "No memory yet"} text={dq ? "Try other words. Search matches meaning, not only exact words." : "Add a fact on the left. Agents also add facts and a record of every finished task as they work."} />}
+        {items.map((r) => <Item key={r.id} r={r} projects={pmap} reload={reload} />)}
+        {!dq && m && items.length < m.total && <Button variant="ghost" onClick={() => setLimit(Math.min(200, limit + 50))} disabled={limit >= 200} data-testid="memory-load-more">{limit >= 200 ? "Showing the newest 200. Search to find older ones" : "Load more"}</Button>}
+      </div>
+    </div>
+  );
+}
+
+const ABOUT_PROMPT = `Please list everything you remember about me from your memory and our past conversations: who I am, my work and business, the tools and technologies I use, how I like things done, my communication style, my goals and my current projects.
+
+Write one fact per line as a plain bullet starting with "- ". No headings, no commentary, and leave out anything you are not sure about.`;
+
+function AboutMe() {
+  const { agents, ws } = useStore();
+  const [text, setText] = useState("");
+  const [facts, setFacts] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [saved, reload] = usePoll("/memory?kind=personal&limit=200", 8000);
+  const ceo = agents.find((a) => a.id === ws?.ceo_id);
+  const copy = () => { navigator.clipboard.writeText(ABOUT_PROMPT); toast.success("Prompt copied. Paste it into ChatGPT or Claude"); };
+  const review = async () => { setBusy(true); try { setFacts((await api.post("/memory/personal", { text })).data.items); } catch (e) { toast.error("Could not read that text"); } setBusy(false); };
+  const save = async () => {
+    setBusy(true);
+    try {
+      const r = await api.post("/memory/personal", { text: facts.map((f) => `- ${f}`).join("\n"), save: true });
+      toast.success(`${r.data.added} new fact${r.data.added === 1 ? "" : "s"} saved for your CEO`); setFacts(null); setText(""); reload();
+    } catch (e) { toast.error("Could not save"); }
+    setBusy(false);
+  };
+  return (
+    <div className="grid xl:grid-cols-12 gap-5">
+      <div className="xl:col-span-5 space-y-3">
+        <Card className="p-5 space-y-3" data-testid="personal-import">
+          <div className="text-sm text-slate-200">1. Ask an assistant that already knows you</div>
+          <pre className="text-xs text-slate-400 whitespace-pre-wrap bg-white/[0.03] border border-white/5 rounded-lg p-3" data-testid="personal-prompt">{ABOUT_PROMPT}</pre>
+          <Button variant="secondary" onClick={copy} data-testid="personal-copy-prompt"><Copy className="h-4 w-4 mr-1" />Copy prompt</Button>
+          <div className="text-sm text-slate-200 pt-2">2. Paste its reply here (or type facts yourself, one per line)</div>
+          <Textarea data-testid="personal-paste-input" rows={6} placeholder="- I run a small design studio&#10;- I prefer short written updates" value={text} onChange={(e) => { setText(e.target.value); setFacts(null); }} className="bg-white/[0.03] border-white/10 text-sm" />
+          {!facts && <Button disabled={!text.trim() || busy} onClick={review} className="bg-sky-500 hover:bg-sky-400 text-white" data-testid="personal-review-btn"><ClipboardPaste className="h-4 w-4 mr-1" />Review facts</Button>}
+          {facts && (
+            <div className="space-y-2" data-testid="personal-review-list">
+              <div className="text-xs text-slate-400">{facts.length ? `${facts.length} fact${facts.length === 1 ? "" : "s"} found. Remove any you don't want your CEO to know.` : "No facts found in that text."}</div>
+              {facts.map((f, i) => (
+                <div key={i} className="flex gap-2 items-start text-sm text-slate-300 bg-white/[0.02] border border-white/5 rounded-lg px-3 py-2">
+                  <span className="flex-1 min-w-0 break-words">{f}</span>
+                  <button aria-label="Remove fact" onClick={() => setFacts(facts.filter((_, j) => j !== i))} className="text-slate-500 hover:text-rose-400 shrink-0" data-testid={`personal-remove-${i}`}><X className="h-4 w-4" /></button>
+                </div>
+              ))}
+              <Button disabled={!facts.length || busy} onClick={save} className="bg-sky-500 hover:bg-sky-400 text-white" data-testid="personal-save-btn"><Plus className="h-4 w-4 mr-1" />Save {facts.length} fact{facts.length === 1 ? "" : "s"}</Button>
+            </div>
+          )}
+        </Card>
+        <p className="text-xs text-slate-500">These facts are added to your CEO's instructions, so they are sent to the CEO's model provider with its prompts. No other agent sees them, and they are never written into your coding agents' files.</p>
+        {!ceo && <p className="text-xs text-amber-300" data-testid="personal-no-ceo">You have no CEO right now, so nobody reads these. Appoint one in AI Team.</p>}
+        {ceo?.runtime === "connector" && <p className="text-xs text-amber-300" data-testid="personal-connector-ceo">{ceo.name} runs on another machine through a connector, so these facts are not sent to it.</p>}
+      </div>
+      <div className="xl:col-span-7 space-y-2">
+        <div className="text-[11px] font-mono text-slate-500" data-testid="personal-count">{saved ? `${saved.total} fact${saved.total === 1 ? "" : "s"} about you` : ""}</div>
+        {saved && !saved.items.length && <Empty icon={UserRound} title="Your CEO doesn't know you yet" text="Copy the prompt, ask ChatGPT or Claude, and paste the reply. Your CEO will then know who you are and how you like to work." />}
+        {(saved?.items || []).map((r) => <Item key={r.id} r={r} projects={{}} reload={reload} />)}
+      </div>
+    </div>
+  );
+}
+
 export default function Brain() {
   const [projects] = usePoll("/projects", 20000);
-  const [scope, setScope] = useState("all");
+  const [scope, setScopeRaw] = useState("all");
+  const [tab, setTab] = useState("memory");
+  // About me exists only company-wide: leaving that scope while it is open would otherwise show an empty panel
+  const setScope = (s) => { setScopeRaw(s); if (s !== "all" && tab === "personal") setTab("memory"); };
   const [res, reload] = usePoll(scope === "all" ? "/resources" : `/resources?project_id=${scope}`, 5000);
   const pmap = Object.fromEntries((projects || []).map((p) => [p.id, p.name]));
+  const [memInfo] = usePoll(`/memory?limit=1${scope === "all" ? "" : `&project_id=${scope}`}`, 8000);
+  const [meInfo] = usePoll("/memory?kind=personal&limit=1", 15000);
   const copyBundle = async () => {
     const r = await api.get(`/resources/bundle${scope === "all" ? "" : `?project_id=${scope}`}`);
     navigator.clipboard.writeText(r.data["AGENTS.md"]); toast.success("AGENTS.md copied — connectors sync it automatically");
@@ -191,22 +290,29 @@ export default function Brain() {
         <Button variant="secondary" onClick={copyBundle} data-testid="copy-bundle-btn"><Copy className="h-4 w-4 mr-1" />Copy AGENTS.md</Button>
       </PageHeader>
       <SyncPanel reload={reload} />
-      <Tabs defaultValue="memory">
-        <TabsList className="bg-white/[0.03] border border-white/5">
-          {Object.entries(KINDS).map(([k, v]) => <TabsTrigger key={k} value={k} data-testid={`brain-tab-${k}`}><v.icon className="h-3.5 w-3.5 mr-1.5" />{v.label} ({(res || []).filter((r) => r.kind === k).length})</TabsTrigger>)}
+      <Tabs value={tab} onValueChange={setTab}>
+        <TabsList className="bg-white/[0.03] border border-white/5 max-w-full overflow-x-auto justify-start">
+          {Object.entries(KINDS).map(([k, v]) => <TabsTrigger key={k} value={k} data-testid={`brain-tab-${k}`}><v.icon className="h-3.5 w-3.5 mr-1.5" />{v.label} ({k === "memory" ? memInfo?.total ?? "…" : (res || []).filter((r) => r.kind === k).length})</TabsTrigger>)}
+          {scope === "all" && <TabsTrigger value="personal" data-testid="brain-tab-personal"><UserRound className="h-3.5 w-3.5 mr-1.5" />About me ({meInfo?.total ?? "…"})</TabsTrigger>}
         </TabsList>
+        {scope === "all" && (
+          <TabsContent value="personal" className="mt-5">
+            <p className="text-sm text-slate-400 mb-4 max-w-3xl">Tell your CEO who you are. ChatGPT and Claude already remember a lot about you: copy the prompt, paste their reply, and your CEO will know your work, your tools and how you like things done. Only the CEO sees this.</p>
+            <AboutMe />
+          </TabsContent>
+        )}
         {Object.entries(KINDS).map(([k, v]) => {
           const items = (res || []).filter((r) => r.kind === k);
           return (
             <TabsContent key={k} value={k} className="mt-5">
               <p className="text-sm text-slate-400 mb-4 max-w-3xl">{v.help} {scope === "all" ? "Adding here shares it with all projects." : `Adding here shares it with everyone on ${pmap[scope]}.`}</p>
-              <div className="grid xl:grid-cols-12 gap-5">
+              {k === "memory" ? <MemoryTab scope={scope} pmap={pmap} /> : <div className="grid xl:grid-cols-12 gap-5">
                 <div className="xl:col-span-5"><AddForm kind={k} scope={scope} onDone={reload} /></div>
                 <div className="xl:col-span-7 space-y-2">
                   {!items.length && <Empty icon={v.icon} title={`No ${v.label.toLowerCase()} yet`} text="Anything you add appears in every agent's context automatically." />}
                   {items.map((r) => <Item key={r.id} r={r} projects={pmap} reload={reload} />)}
                 </div>
-              </div>
+              </div>}
             </TabsContent>
           );
         })}

@@ -36,7 +36,22 @@ Upgrade 2: native Hermes Agent, OpenClaw and other agents; agent collaboration; 
   - A one-agent company completes developer/architect/devops tasks without peer review (noted on the task); review returns when a second agent is hired.
   - Without `EMERGENT_LLM_KEY`, files are stored under `AGENTOS_DATA_DIR` (default `~/.agentos/files`).
   - Not verified: macOS/Linux; the existing regression suite `test_agentos_api.py` (needs an Emergent key); Copilot and Antigravity through a connector (commands added from their help text).
+- DONE 2026-11-14: Unlimited, searchable memory (design: docs/superpowers/specs/2026-11-14-searchable-memory-design.md)
+  - memory.py: local embeddings (fastembed, BAAI/bge-small-en-v1.5, one-time download), in-process vector index over `resources`, hybrid meaning + keyword search, keyword-only fallback when the model is unavailable, near-duplicate skip.
+  - Prompts carry 8 pinned memories plus the 10 most relevant to the task (was: the 25 newest); recent deliverables 6 → 3.
+  - Agents end each deliverable with `SUMMARY:` (saved as a searchable task record) and may reply `RECALL: <question>` once per task run to search every project's memory.
+  - Personal memory ("About me" tab): paste a reply from ChatGPT or Claude, review, save. Stored as kind `personal`; only a CEO that runs on this machine receives it.
+  - Shared Brain Memory tab: search, pin, load more. CLI push carries only pinned memories (newest 50, 300 characters each).
+  - Claude Code agents run locally without the owner's personal hooks, plugins, MCP servers and slash commands (a call dropped from 40k–85k tokens to about 6k).
+  - Not verified: memory in languages other than English; behaviour above a few thousand memories (tested with 300).
+- DONE 2026-11-14: CEO chat and the requirement loop (design: docs/superpowers/specs/2026-11-14-ceo-requirement-loop-design.md)
+  - CEO page: a chatbot-style private chat with the CEO (any question, 30-message history, personal facts). When the owner wants work, the CEO writes the requirement back and ends with `REQUIREMENT: title | project` or `NEW PROJECT: name | manager`; the owner confirms a card (or approves the proposal) before anything starts.
+  - loop.py: requirements (`draft|queued|active|review|done|cancelled`). The project manager plans a round of up to 5 tasks for the project's team, is called again with each task's summary when the round ends, and replies with more tasks or `DONE:`. Caps: 5 rounds, one extra per rejection, three errors fail a task, one active requirement per project, a failed manager call retried after 10 minutes. Driven by the orchestrator's 5-second pass, database checks only.
+  - Projects have `mode` (`requirements` for projects created in the app, `stages` when the API omits it), `pm_id` and `team_ids`; tasks are assigned only within the team. One owner approval at the end (`requirement_done`), opened after the requirement's pull requests are decided. Staged projects are unchanged and can be switched one way.
+  - Live result on Codex: a one-line page change went plan → build → peer review → DONE → approval in 86 seconds and one round. Before the manager was told that a round's tasks run at the same time and that the team works in text only, a first run burned four rounds chasing evidence nobody could produce.
+  - Not verified: more than one project running at once; a CEO or manager on a provider other than Codex; long requirements near the round cap with real models.
 - P1: auth/multi-user (Emergent-managed) if shared beyond owner
+- P1: per-project knowledge graph (Graphify) to cut prompt size further
 - P1: let `cli` agents work in a real project folder with file edits behind owner approval (today they answer with text only)
 - P2: Hermes, OpenClaw, OpenCode, Aider as local `cli` runtimes once each has a verified read-only mode
 - P2: email notifications for escalations; agent evaluation scoring trends; drag-and-drop Kanban

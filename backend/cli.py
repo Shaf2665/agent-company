@@ -115,7 +115,10 @@ def build(vendor, exe, model, prompt):
     """Returns (argv, stdin_text). Prompts go on stdin where the CLI accepts it: npm .cmd shims on Windows mangle long arguments."""
     m = model if model and model != "default" else None
     if vendor == "claude_code":
-        return [exe, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan"] + (["--model", m] if m else []), prompt
+        # isolated from the owner's personal Claude Code setup: no user hooks or plugins (so their own memory plugins do not
+        # record the company's runs), no MCP servers, no slash commands. Shared context arrives in the prompt instead.
+        return [exe, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan", "--setting-sources", "project",
+                "--strict-mcp-config", "--disable-slash-commands"] + (["--model", m] if m else []), prompt
     if vendor == "codex":
         return [exe, "exec", "--json", "--skip-git-repo-check", "-s", "read-only"] + (["-m", m] if m else []) + ["-"], prompt
     if vendor == "copilot":

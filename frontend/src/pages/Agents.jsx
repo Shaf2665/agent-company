@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Plus, Zap, RotateCcw, Trash2, Pencil, Cpu, Laptop, Crown, KeyRound, Terminal } from "lucide-react";
 import { toast } from "sonner";
-import { api, countdown, fmt } from "../lib/api";
+import { api, countdown, fmt, usePoll } from "../lib/api";
 import { useStore } from "../lib/store";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -118,7 +118,9 @@ function AgentCard({ a, onEdit }) {
 }
 
 function OrgChart({ agents }) {
-  const { meta, ws } = useStore();
+  const { meta, ws, byId } = useStore();
+  const [projects] = usePoll("/projects", 15000);
+  const loops = (projects || []).filter((p) => p.mode === "requirements" && p.status === "active");
   const ceo = agents.find((a) => a.id === ws?.ceo_id);
   const pms = ceo ? [ceo] : agents.filter((a) => a.role === "pm");
   const others = agents.filter((a) => !pms.includes(a));
@@ -130,6 +132,18 @@ function OrgChart({ agents }) {
         <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-sky-500/10 border border-sky-500/30"><Crown className="h-4 w-4 text-sky-300" /><span className="text-sm text-sky-100">You · Owner</span></div>
         <div className="pl-6 border-l border-white/10 flex flex-wrap gap-2">{pms.length ? pms.map(chip) : <span className="text-xs text-slate-500">No PM yet — hire one to plan work</span>}</div>
         <div className="pl-12 border-l border-white/10 ml-6 flex flex-wrap gap-2">{others.map(chip)}</div>
+        {loops.length > 0 && (
+          <div className="w-full mt-3 pt-4 border-t border-white/5 space-y-3" data-testid="org-projects">
+            <div className="text-[10px] font-mono uppercase tracking-widest text-slate-500">Projects: the CEO hands requirements to each project manager, who assigns them to the team</div>
+            {loops.map((p) => (
+              <div key={p.id} className="flex flex-wrap items-center gap-2" data-testid={`org-project-${p.id}`}>
+                <span className="text-sm text-slate-300 w-full sm:w-40 truncate">{p.name}</span>
+                {byId[p.pm_id] ? <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/20"><AgentAvatar agent={byId[p.pm_id]} size={24} /><div><div className="text-sm text-slate-200">{byId[p.pm_id].name}</div><div className="text-[10px] text-amber-300">Project manager</div></div></div> : <span className="text-xs text-amber-300">No manager: the CEO stands in</span>}
+                {(p.team_ids || []).filter((x) => x !== p.pm_id && byId[x]).map((x) => chip(byId[x]))}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </Card>
   );

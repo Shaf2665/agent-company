@@ -5,6 +5,7 @@ import { useStore } from "../lib/store";
 import { StatusDot } from "./common";
 
 const NAV = [
+  { to: "/ceo", icon: Crown, label: "CEO" },
   { to: "/", icon: LayoutGrid, label: "Overview", end: true },
   { to: "/projects", icon: FolderKanban, label: "Projects" },
   { to: "/board", icon: Columns3, label: "Task Board" },
@@ -70,7 +71,7 @@ function MobileNav() {
 
 export default function Layout() {
   const { pathname } = useLocation();
-  const full = pathname.startsWith("/chat");
+  const full = pathname.startsWith("/chat") || pathname.startsWith("/ceo");
   return (
     <div className="flex min-h-screen bg-[#0B0F17] text-slate-200">
       <Sidebar />

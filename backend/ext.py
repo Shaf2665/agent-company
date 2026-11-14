@@ -8,13 +8,17 @@ from fastapi.responses import Response
 from pydantic import BaseModel
 
 import engine
+import memory
 import storage
 from engine import iso, uid, activity, post_message
 from catalog import PROVIDER_PRESETS, RESOURCE_KINDS, ROLES
 
 router = APIRouter(prefix="/api")
 P = {"_id": 0}
+RP = {"_id": 0, "embedding": 0}  # resources: embeddings are internal to memory.py and never leave the API
 MAX_UPLOAD = 25 * 1024 * 1024
+SYNC_MEMORIES, SYNC_CHARS = 50, 300  # what a CLI push may carry: memory is uncapped, instruction files must not be
+SHAREABLE = {"enabled": {"$ne": False}, "$or": [{"kind": {"$in": ["skill", "plugin", "mcp"]}}, {"kind": "memory", "pinned": True}]}
 
 
 def db():
@@ -37,16 +41,20 @@ class ResourcePatch(BaseModel):
     config: Optional[dict] = None
     enabled: Optional[bool] = None
     project_id: Optional[str] = None
+    pinned: Optional[bool] = None
 
 
 @router.get("/resources")
 async def list_resources(kind: Optional[str] = None, project_id: Optional[str] = None):
     q = {}
-    if kind:
-        q["kind"] = kind
     if project_id:
         q["$or"] = [{"project_id": None}, {"project_id": project_id}]
-    return await db().resources.find(q, P).sort("updated_at", -1).to_list(500)
+    if kind:
+        return await db().resources.find({**q, "kind": kind}, RP).sort("updated_at", -1).to_list(500)
+    # memory is uncapped (browse and search it through /memory), so it must never crowd out skills, plugins and MCP servers
+    rest = await db().resources.find({**q, "kind": {"$nin": list(memory.KINDS)}}, RP).sort("updated_at", -1).to_list(1000)  # personal facts: /memory only
+    mem = await db().resources.find({**q, "kind": "memory"}, RP).sort("updated_at", -1).to_list(200)
+    return sorted(rest + mem, key=lambda r: r.get("updated_at") or "", reverse=True)
 
 
 @router.post("/resources")
@@ -54,9 +62,16 @@ async def create_resource(r: ResourceIn):
     if r.kind not in RESOURCE_KINDS:
         raise HTTPException(400, "Unknown resource kind")
     doc = {"id": uid(), **r.model_dump(), "created_by": "Owner", "version": 1, "created_at": iso(), "updated_at": iso()}
+    if r.kind == "personal":
+        doc["project_id"] = None  # facts about the owner are never scoped to, or shared with, a project
+    if r.kind in memory.KINDS:
+        doc.update(pinned=r.kind == "memory", mtype="fact")  # what the owner writes is pinned: always in prompts, synced to CLIs
     await db().resources.insert_one(doc)
     doc.pop("_id", None)
-    await activity("shared", f"Owner added {r.kind} \"{r.name}\" — now available to every agent", None, r.project_id)
+    if r.kind in memory.KINDS:
+        await memory.embed_doc(db(), doc["id"])
+    await activity("shared", "Owner added a personal fact for the CEO" if r.kind == "personal"
+                   else f"Owner added {r.kind} \"{r.name}\" — now available to every agent", None, doc["project_id"])
     return doc
 
 
@@ -64,17 +79,71 @@ async def create_resource(r: ResourceIn):
 async def patch_resource(rid: str, body: ResourcePatch):
     upd = {k: v for k, v in body.model_dump(exclude_unset=True).items()}
     await db().resources.update_one({"id": rid}, {"$set": {**upd, "updated_at": iso()}, "$inc": {"version": 1}})
-    return await db().resources.find_one({"id": rid}, P)
+    if "content" in upd:
+        await memory.embed_doc(db(), rid)
+    memory.invalidate()
+    return await db().resources.find_one({"id": rid}, RP)
 
 
 @router.delete("/resources/{rid}")
 async def delete_resource(rid: str):
     await db().resources.delete_one({"id": rid})
+    memory.invalidate()
     return {"ok": True}
+
+
+# ---------- memory: uncapped, searchable ----------
+@router.get("/memory")
+async def list_memory(q: str = "", project_id: Optional[str] = None, kind: str = "memory", skip: int = Query(0, ge=0),
+                      limit: int = Query(50, ge=1, le=200)):
+    """Search by meaning and keyword when q is given, otherwise a newest-first page."""
+    if kind not in memory.KINDS:
+        raise HTTPException(400, "Unknown memory kind")
+    scope = {"kind": kind}
+    if project_id and kind == "memory":
+        scope["project_id"] = {"$in": [None, project_id]}
+    semantic = not memory._model_failed
+    if q.strip():
+        items, semantic = await memory.search(db(), q, kind, [None, project_id] if project_id and kind == "memory" else None, limit)
+    else:
+        items = await db().resources.find(scope, RP).sort("updated_at", -1).skip(skip).limit(limit).to_list(limit)
+    return {"items": items, "total": await db().resources.count_documents(scope), "semantic": semantic, "synced_cap": SYNC_MEMORIES,
+            "pinned_total": await db().resources.count_documents({"kind": "memory", "project_id": None, "pinned": True, "enabled": {"$ne": False}})}
+
+
+class PersonalIn(BaseModel):
+    text: str
+    save: bool = False
+
+
+@router.post("/memory/personal")
+async def personal_memory(body: PersonalIn):
+    """Facts about the owner, for the CEO only. Paste a reply from ChatGPT or Claude: save=false previews the parsed facts."""
+    items = memory.parse_facts(body.text[:200000])
+    added = 0
+    if body.save:
+        for fact in items:
+            added += 1 if await memory.add(db(), "personal", fact, None, "Owner") else 0
+        if added:
+            await activity("shared", f"Owner added {added} personal fact(s) for the CEO")
+    return {"items": items, "added": added}
+
+
+def shareable(res):
+    """What may leave the app in a bundle or CLI push: skills, plugins, MCP servers and the newest pinned memories, trimmed.
+    Personal facts and unpinned memories never do."""
+    mem = sorted((r for r in res if r["kind"] == "memory" and r.get("pinned")), key=lambda r: r.get("updated_at") or "", reverse=True)
+    return [r for r in res if r["kind"] in ("skill", "plugin", "mcp")] + [{**m, "content": m["content"][:SYNC_CHARS]} for m in mem[:SYNC_MEMORIES]]
+
+
+def bundle_query(project_id=None):
+    scope = {"$or": [{"project_id": None}, {"project_id": project_id}]} if project_id else {"project_id": None}
+    return {"$and": [scope, SHAREABLE]}
 
 
 def bundle_files(res):
     """Builds portable config files (AGENTS.md / CLAUDE.md / .mcp.json) so every CLI agent loads the same context."""
+    res = shareable(res)
     mcp = {}
     for r in res:
         if r["kind"] == "mcp" and r.get("enabled", True):
@@ -99,8 +168,7 @@ def bundle_files(res):
 
 @router.get("/resources/bundle")
 async def resource_bundle(project_id: Optional[str] = None):
-    q = {"$or": [{"project_id": None}, {"project_id": project_id}]} if project_id else {"project_id": None}
-    return bundle_files(await db().resources.find(q, P).to_list(500))
+    return bundle_files(await db().resources.find(bundle_query(project_id), RP).to_list(5000))
 
 
 SOURCE_LABEL = {"claude_code": "Claude Code", "codex": "Codex", "cursor": "Cursor", "antigravity": "Gemini/Antigravity",
@@ -112,12 +180,12 @@ async def upsert_items(items, origin):
     added = updated = 0
     for it in items[:600]:
         kind = it.get("kind")
-        if kind not in RESOURCE_KINDS or not (it.get("name") or it.get("content")):
+        if kind not in RESOURCE_KINDS or kind == "personal" or not (it.get("name") or it.get("content")):  # personal facts are never imported from a machine
             continue
         content = (it.get("content") or "")[:8000]
         q = {"kind": kind, "project_id": None}
         q.update({"content": content} if kind == "memory" else {"name": {"$regex": f"^{re.escape(it['name'][:120])}$", "$options": "i"}})
-        cur = await db().resources.find_one(q, P)
+        cur = await db().resources.find_one(q, RP)
         if cur:
             if kind != "memory" and (cur.get("content") != content or cur.get("config") != (it.get("config") or {})):
                 await db().resources.update_one({"id": cur["id"]}, {"$set": {"content": content, "config": it.get("config") or {}, "updated_at": iso()},
@@ -127,14 +195,17 @@ async def upsert_items(items, origin):
         src = it.get("source", "import")
         await db().resources.insert_one({"id": uid(), "kind": kind, "project_id": None, "name": it.get("name", content[:60])[:120],
                                          "content": content, "config": it.get("config") or {}, "enabled": True, "source": src,
+                                         **({"pinned": True, "mtype": "fact"} if kind == "memory" else {}),
                                          "created_by": f"Imported from {SOURCE_LABEL.get(src, src)}{f' ({origin})' if origin else ''}",
                                          "version": 1, "created_at": iso(), "updated_at": iso()})
         added += 1
+    if added:
+        await memory.backfill(db())  # embeddings for the new memories
     return added, updated
 
 
 async def export_bundle():
-    res = await db().resources.find({"project_id": None, "enabled": {"$ne": False}}, P).to_list(1000)
+    res = shareable(await db().resources.find({"$and": [{"project_id": None, "enabled": {"$ne": False}}, SHAREABLE]}, RP).to_list(5000))
     pick = lambda k: [{"name": r["name"], "content": r["content"], "source": r.get("source")} for r in res if r["kind"] == k]  # noqa: E731
     return {"memory": pick("memory"), "skills": pick("skill"), "plugins": pick("plugin"),
             "mcp": {r["name"]: r.get("config") or {} for r in res if r["kind"] == "mcp"}}

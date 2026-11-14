@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useParams, Link } from "react-router-dom";
-import { Plus, Loader2, GitBranch, GitCommit, MessagesSquare, Check, X } from "lucide-react";
+import { Plus, Loader2, GitBranch, GitCommit, MessagesSquare, Check, X, Users, Repeat } from "lucide-react";
 import { toast } from "sonner";
 import { api, timeAgo, usePoll } from "../lib/api";
 import { useStore } from "../lib/store";
@@ -14,6 +14,7 @@ import { AgentAvatar, Card, Empty, RoleTag, Stepper, TaskStatus } from "../compo
 import TaskSheet from "../components/TaskSheet";
 import { Sel } from "./Agents";
 import { ActivityFeed } from "./Overview";
+import { RequirementCard } from "./Ceo";
 
 function GitPanel({ pid, repo, autoPr, onSave, onToggle }) {
   const [git] = usePoll(`/projects/${pid}/git`, 60000);
@@ -62,6 +63,58 @@ function GateCard({ ap, reload }) {
   );
 }
 
+function TeamCard({ p, onSave }) {
+  const { agents, byId } = useStore();
+  const team = p.team_ids || [];
+  const toggle = (id) => onSave({ team_ids: team.includes(id) ? team.filter((x) => x !== id) : [...team, id] });
+  return (
+    <Card className="p-5" data-testid="team-card">
+      <div className="text-xs font-mono uppercase tracking-widest text-slate-500 flex items-center gap-1.5"><Users className="h-3.5 w-3.5" />Team</div>
+      <div className="text-xs text-slate-500 mt-2 mb-1">Project manager: plans each round and decides when a requirement is done</div>
+      <Sel testid="team-pm-select" value={byId[p.pm_id] ? p.pm_id : ""} onChange={(pm_id) => onSave({ pm_id })} items={agents.map((a) => [a.id, `${a.name} · ${a.role}`])} />
+      <div className="text-xs text-slate-500 mt-4 mb-2">Members: only they pick up this project's tasks</div>
+      <div className="flex flex-wrap gap-1.5">
+        {agents.map((a) => {
+          const on = team.includes(a.id);
+          return <button key={a.id} disabled={a.id === p.pm_id} onClick={() => toggle(a.id)} data-testid={`team-member-${a.id}`}
+            className={`text-xs px-2.5 py-1.5 rounded-full border ${on ? "border-sky-500/50 bg-sky-500/10 text-sky-100" : "border-white/10 text-slate-400 hover:border-white/20"} ${a.id === p.pm_id ? "opacity-70 cursor-default" : ""}`}>{a.name}</button>;
+        })}
+      </div>
+      {team.length < 2 && <p className="text-xs text-amber-300 mt-3">The manager is working alone, so tasks finish without peer review. Add members to turn it on.</p>}
+    </Card>
+  );
+}
+
+function Requirements({ p, reload }) {
+  const [reqs, reloadReqs] = usePoll(`/requirements?project_id=${p.id}`, 4000);
+  const [f, setF] = useState(null);
+  const again = () => { reloadReqs(); reload(); };
+  const apById = Object.fromEntries(p.approvals.map((a) => [a.id, a]));
+  const add = async () => {
+    try { await api.post("/requirements", { project_id: p.id, ...f }); setF(null); again(); toast.success("Requirement handed to the project manager"); }
+    catch (e) { toast.error(e.response?.data?.detail || "Could not add the requirement"); }
+  };
+  return (
+    <Card className="lg:col-span-8 p-6" data-testid="requirements-card">
+      <div className="flex items-center justify-between gap-3">
+        <div><div className="text-xs font-mono uppercase tracking-widest text-sky-400 flex items-center gap-1.5"><Repeat className="h-3.5 w-3.5" />Requirements</div>
+          <p className="text-sm text-slate-400 mt-1">Each requirement goes to the project manager, who assigns the team round by round and reports back. You approve once, at the end.</p></div>
+        <Button size="sm" variant="secondary" onClick={() => setF({ title: "", brief: "" })} data-testid="add-requirement-btn"><Plus className="h-4 w-4 mr-1" />New</Button>
+      </div>
+      {!p.autopilot && <div className="text-sm text-amber-300 mt-3">Autopilot is paused: nothing is planned or started until you turn it on.</div>}
+      {f && (
+        <div className="mt-4 space-y-2" data-testid="new-requirement-form">
+          <Input data-testid="new-requirement-title" placeholder="What do you need? (short title)" value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} className="bg-white/[0.03] border-white/10" />
+          <Textarea data-testid="new-requirement-brief" rows={3} placeholder="Details: the goal, the scope, what done means" value={f.brief} onChange={(e) => setF({ ...f, brief: e.target.value })} className="bg-white/[0.03] border-white/10 text-sm" />
+          <div className="flex gap-2"><Button size="sm" disabled={!f.title.trim()} onClick={add} className="bg-sky-500 hover:bg-sky-400 text-white" data-testid="new-requirement-save">Hand to the project manager</Button><Button size="sm" variant="ghost" onClick={() => setF(null)}>Cancel</Button></div>
+        </div>
+      )}
+      {reqs && !reqs.length && !f && <div className="mt-4"><Empty title="No requirements yet" text="Tell your CEO what you need in the CEO chat, or press New. The project manager takes it from there." /></div>}
+      {(reqs || []).map((r) => <RequirementCard key={r.id} r={r} approval={apById[r.approval_id]} reload={again} showProject={false} />)}
+    </Card>
+  );
+}
+
 export default function ProjectDetail() {
   const { id } = useParams();
   const { byId } = useStore();
@@ -73,8 +126,11 @@ export default function ProjectDetail() {
   const stage = p.stages[p.stage_index];
   const stageTasks = p.tasks.filter((t) => t.stage_key === stage.key);
   const done = stageTasks.filter((t) => t.status === "done").length;
+  const loop = p.mode === "requirements";
+  const groups = loop ? [{ key: "requirement", name: "Requirement tasks" }, ...p.stages] : p.stages;
+  const toLoop = async () => { if (window.confirm("Switch this project to the requirement loop? Stage gates stop, and you tell the CEO what you need instead. This cannot be undone.")) { await patch({ mode: "requirements" }); toast.success("Switched. Add a requirement or talk to your CEO"); } };
   const patch = async (body) => { await api.patch(`/projects/${id}`, body); reload(); };
-  const createTask = async () => { await api.post("/tasks", { ...add, project_id: id }); setAdd(null); reload(); toast.success("Task added to backlog"); };
+  const createTask = async () => { try { await api.post("/tasks", { ...add, project_id: id }); setAdd(null); reload(); toast.success("Task added to backlog"); } catch (e) { toast.error(e.response?.data?.detail || "Could not add the task"); } };
   return (
     <div>
       <div className="flex flex-col md:flex-row justify-between gap-4 mb-6 fade-up">
@@ -84,13 +140,14 @@ export default function ProjectDetail() {
           <p className="text-sm text-slate-400 mt-1 max-w-2xl">{p.description}</p>
         </div>
         <div className="flex items-center gap-3 h-fit">
+          {!loop && <Button variant="ghost" size="sm" onClick={toLoop} data-testid="switch-to-loop-btn"><Repeat className="h-4 w-4 mr-1" />Use requirement loop</Button>}
           {p.channel_id && <Link to={`/chat/${p.channel_id}`}><Button variant="ghost" size="sm" data-testid="project-chat-btn"><MessagesSquare className="h-4 w-4 mr-1" />Project chat</Button></Link>}
           <label className="flex items-center gap-2 text-sm text-slate-300 px-3 py-1.5 rounded-full border border-white/10"><Switch checked={p.autopilot} onCheckedChange={(v) => patch({ autopilot: v })} data-testid="autopilot-switch" />Autopilot</label>
         </div>
       </div>
-      <Stepper stages={p.stages} index={p.stage_index} status={p.status} />
+      {!loop && <Stepper stages={p.stages} index={p.stage_index} status={p.status} />}
       <div className="grid lg:grid-cols-12 gap-6 mt-6">
-        <Card className="lg:col-span-8 p-6" data-testid="current-stage-card">
+        {loop ? <Requirements p={p} reload={reload} /> : <Card className="lg:col-span-8 p-6" data-testid="current-stage-card">
           {p.status === "completed" ? <div className="font-heading text-xl text-emerald-300">Project completed. Great work, team.</div> : (
             <>
               <div className="text-xs font-mono uppercase tracking-widest text-sky-400">Now · Stage {p.stage_index + 1} of {p.stages.length}</div>
@@ -101,9 +158,10 @@ export default function ProjectDetail() {
               {!p.autopilot && <div className="text-sm text-amber-300 mt-4">Autopilot is paused — agents won't pick up new work until you turn it on.</div>}
             </>
           )}
-        </Card>
-        <div className="lg:col-span-4 space-y-4">{p.approvals.map((ap) => <GateCard key={ap.id} ap={ap} reload={reload} />)}
-          {!p.approvals.length && <Card className="p-5 text-sm text-slate-500">No decisions pending. You'll be asked to approve when this stage is complete.</Card>}</div>
+        </Card>}
+        <div className="lg:col-span-4 space-y-4">{loop && <TeamCard p={p} onSave={patch} />}
+          {p.approvals.filter((ap) => !loop || ap.type !== "requirement_done").map((ap) => <GateCard key={ap.id} ap={ap} reload={reload} />)}
+          {!p.approvals.length && !loop && <Card className="p-5 text-sm text-slate-500">No decisions pending. You'll be asked to approve when this stage is complete.</Card>}</div>
       </div>
       <Tabs defaultValue="tasks" className="mt-8">
         <TabsList className="bg-white/[0.03] border border-white/5">
@@ -113,7 +171,7 @@ export default function ProjectDetail() {
         <TabsContent value="tasks" className="mt-4">
           <div className="flex justify-end mb-3"><Button size="sm" variant="secondary" onClick={() => setAdd({ title: "", description: "", role: "developer", priority: 2 })} data-testid="add-task-btn"><Plus className="h-4 w-4 mr-1" />Add task</Button></div>
           <div className="space-y-6">
-            {p.stages.filter((s) => p.tasks.some((t) => t.stage_key === s.key)).map((s) => (
+            {groups.filter((s) => p.tasks.some((t) => t.stage_key === s.key)).map((s) => (
               <div key={s.key}><div className="text-[10px] font-mono uppercase tracking-widest text-slate-500 mb-2">{s.name}</div>
                 <Card className="divide-y divide-white/5">
                   {p.tasks.filter((t) => t.stage_key === s.key).map((t) => (

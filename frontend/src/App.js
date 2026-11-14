@@ -19,6 +19,7 @@ import Brain from "./pages/Brain";
 import Files from "./pages/Files";
 import Providers from "./pages/Providers";
 import Browser from "./pages/Browser";
+import Ceo from "./pages/Ceo";
 
 function Gate() {
   const { ws, meta } = useStore();
@@ -28,6 +29,7 @@ function Gate() {
     <Routes>
       <Route element={<Layout />}>
         <Route index element={<Overview />} />
+        <Route path="ceo" element={<Ceo />} />
         <Route path="projects" element={<Projects />} />
         <Route path="projects/:id" element={<ProjectDetail />} />
         <Route path="board" element={<Board />} />

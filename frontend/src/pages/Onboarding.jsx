@@ -57,7 +57,7 @@ export default function Onboarding() {
       await api.post("/onboarding", {
         company_name: company.trim(), ceo: true,
         agents: [{ name: ceo.name.trim(), vendor: ceo.vendor, role: "pm", plan: ceo.plan, model: ceo.model, runtime: "cli" }],
-        ...(withProject ? { project: { ...proj, autopilot: true } } : {}),
+        ...(withProject ? { project: { ...proj, autopilot: true, mode: "requirements" } } : {}),
       });
       toast.success(withProject ? `Your company is open. ${ceo.name.trim()} is planning your project.` : `Your company is open. ${ceo.name.trim()} is ready.`);
       reloadAgents(); reloadWs();

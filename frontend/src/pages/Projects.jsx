@@ -16,7 +16,7 @@ export default function Projects() {
   const [f, setF] = useState({ name: "", description: "", lifecycle: "sdlc", repo_url: "" });
   const nav = useNavigate();
   const create = async () => {
-    const r = await api.post("/projects", { ...f, autopilot: true });
+    const r = await api.post("/projects", { ...f, autopilot: true, mode: "requirements" });
     toast.success("Project created — your PM is planning the first stage");
     setOpen(false); reload(); nav(`/projects/${r.data.id}`);
   };

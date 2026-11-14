@@ -99,7 +99,7 @@ PROVIDER_PRESETS = {
     "custom": {"label": "Custom OpenAI-compatible", "base_url": "", "note": "Any /chat/completions endpoint"},
 }
 
-RESOURCE_KINDS = ["memory", "skill", "plugin", "mcp"]
+RESOURCE_KINDS = ["memory", "skill", "plugin", "mcp", "personal"]  # personal = facts about the owner, for the CEO only
 
 
 def stages_for(project):
