@@ -17,7 +17,7 @@ The architecture, design system and contribution workflow are described in [`des
 | **Shared Brain** | Company-wide or per-project memory, skills, plugins and MCP servers shared by all agents. It imports from and pushes to every CLI's own config, with live sync, a preview before each push and undo. |
 | **Files** | Shared project drive (Emergent Object Storage). Agents can be assigned folders. Files keep versions and a shared change history, and files changed on your machine sync back. |
 | **Git** | Shows repo branches and commits. Approved coding tasks get their own branch and pull request, which you merge from the Approvals inbox. |
-| **Agent Browser** | Live preview of your app or site with a DevTools-style inspector (select an element, edit its styles or CSS live, see console output) and "Send to agent". Agents automatically get a snapshot of each live URL in their task. |
+| **Agent Browser** | Live preview of your app or site with a DevTools-style inspector (select an element, edit its styles or CSS live, see console output) and "Send to agent". Agents get **real desktop and mobile screenshots** (headless Chromium) of each live URL and each HTML page they wrote, sent to vision models so they can judge layout and visual polish. |
 | **Providers** | Bring your own keys: OpenRouter, Groq, Google AI Studio, Mistral, DeepSeek, Together, OpenAI, Ollama or any OpenAI-compatible API. Models are discovered automatically. |
 | **Connectors** | Run real CLIs on your laptop or a VM through a single-file Python connector. |
 | **Analytics & logs** | Token usage per agent and per model, quota reset timers, and a real-time activity log. |
@@ -99,6 +99,7 @@ Shared Brain pushes write into each CLI's native config inside marked `agentos` 
 - Open **Agent Browser**, then type a public URL or click a page your agents built (HTML files in the project drive).
 - With **Inspect** on, hover and click elements to see their selector, HTML and computed styles. Edit values or write CSS to see changes live, and switch between desktop, tablet and mobile widths.
 - Click **Send to agent** to create a precise UI task with your edits, assigned to the best agent or one you pick.
+- **Screenshot** shows the exact desktop (1280×800) and mobile (390×844) renders agents receive. During tasks and reviews, these shots are attached to the model call as images and saved to Files → `/screenshots` (connected CLI agents get them in `.agentos/files/screenshots`).
 - **Set as project preview** makes that URL visible to agents in every task.
 - External sites open with scripts **off** for safety. Turn on **Run scripts** for single-page apps you trust.
 - `localhost` can't be reached from the server, so expose a local dev server with a tunnel (`ngrok http 3000`, `cloudflared tunnel`).
@@ -118,6 +119,7 @@ design.md  architecture, design system and the build/improve workflow
 | "Budget exceeded" / LLM errors | Top up the Universal Key (Profile → Universal Key) or assign agents to your own provider |
 | Pull requests not created | Add `GITHUB_TOKEN`, set the project's GitHub URL (Project → Git), and make sure the repo has at least one commit |
 | Connector shows offline | Check the `--server` URL and token. The machine must reach the server over HTTPS |
+| Screenshots fail | The server needs Chromium. It is installed automatically on first use (`python -m playwright install chromium`); install it manually if the server has no internet access |
 | Agent Browser can't open a page | Use a public URL or a tunnel. Some sites block server fetches; try with **Run scripts** on |
 | Inspector doesn't select elements | The dashboard and the API must share one origin (see section 3) |
 

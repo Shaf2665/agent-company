@@ -178,12 +178,18 @@ async def snapshot(url, html=None, base_css=""):
 URL_RE = re.compile(r"https?://[^\s)\"'<>\]]+")
 
 
-async def snapshots_for(task, project):
+def task_urls(task, project):
     urls = []
     for src in [project.get("preview_url") or "", task.get("description", ""), *[c.get("text", "") for c in task.get("checkpoints", [])[-4:]]]:
         for u in URL_RE.findall(src):
-            if u not in urls and "github.com" not in u:
+            u = u.rstrip(".,;:`")
+            if u not in urls and "github.com" not in u and "/api/browser/" not in u:
                 urls.append(u)
+    return urls
+
+
+async def snapshots_for(task, project):
+    urls = task_urls(task, project)
     out = []
     for u in urls[:2]:
         try:
@@ -191,6 +197,21 @@ async def snapshots_for(task, project):
         except Exception as e:
             out.append(f"LIVE PREVIEW of {u}: unavailable ({str(e)[:80]})")
     return "\n\n".join(out)
+
+
+@router.get("/screenshot")
+async def screenshot_api(url: Optional[str] = None, project_id: Optional[str] = None, path: Optional[str] = None, device: str = "desktop", full: bool = False):
+    import shots
+    target = shots.drive_url(project_id, path) if project_id and path else url
+    if not target:
+        raise HTTPException(400, "url or project_id+path required")
+    if not target.startswith(shots.INTERNAL):
+        await assert_public(target)
+    try:
+        data = await shots.screenshot(target, device, full)
+    except Exception as e:
+        raise HTTPException(400, f"Screenshot failed: {str(e)[:200]}")
+    return Response(content=data, media_type="image/jpeg")
 
 
 @router.get("/snapshot")

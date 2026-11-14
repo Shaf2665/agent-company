@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, RotateCw, MousePointer2, Monitor, Tablet, Smartphone, Globe, FileCode, Pin } from "lucide-react";
+import { ArrowLeft, ArrowRight, RotateCw, MousePointer2, Monitor, Tablet, Smartphone, Globe, FileCode, Pin, Camera, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, BASE, usePoll } from "../lib/api";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
 import { Switch } from "../components/ui/switch";
 import { PageHeader } from "../components/common";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "../components/ui/dialog";
 import Inspector, { PROPS, cssPath } from "../components/Inspector";
 import { Sel } from "./Agents";
 
@@ -89,6 +90,20 @@ export default function Browser() {
     return () => window.removeEventListener("message", h);
   }, [go]);
 
+  const [shots, setShots] = useState(null);
+  const takeShots = async () => {
+    if (!target) return;
+    setShots({ loading: true, items: [] });
+    const q = target.startsWith("project:") ? (() => { const [, p, ...r] = target.split(":"); return `project_id=${p}&path=${encodeURIComponent(r.join(":"))}`; })() : `url=${encodeURIComponent(target)}`;
+    const items = [];
+    for (const dev of ["desktop", "mobile"]) {
+      try {
+        const r = await api.get(`/browser/screenshot?${q}&device=${dev}`, { responseType: "blob" });
+        items.push({ dev, src: URL.createObjectURL(r.data) });
+      } catch (e) { toast.error(`${dev} screenshot failed`); }
+    }
+    setShots({ loading: false, items });
+  };
   const pinPreview = async () => {
     if (!pid || !target || target.startsWith("project:")) return;
     await api.patch(`/projects/${pid}`, { preview_url: target });
@@ -98,7 +113,7 @@ export default function Browser() {
 
   return (
     <div>
-      <PageHeader title="Agent Browser" sub="See the app your agents are building, live. Inspect any element like Chrome DevTools, tweak its styles, then send the change to an agent. Agents automatically get a snapshot of every live URL in their tasks." />
+      <PageHeader title="Agent Browser" sub="See the app your agents are building, live. Inspect any element like Chrome DevTools, tweak its styles, then send the change to an agent. Agents automatically get real desktop and mobile screenshots plus a page snapshot of every live URL in their tasks." />
       <div className="flex flex-wrap items-center gap-2 mb-3">
         <Sel testid="browser-project-select" className="w-44 h-9" value={pid || ""} onChange={setPid} items={(projects || []).map((p) => [p.id, p.name])} />
         <Button size="icon" variant="ghost" aria-label="Back" disabled={hist.i <= 0} onClick={() => setHist((h) => ({ ...h, i: h.i - 1 }))} data-testid="browser-back"><ArrowLeft className="h-4 w-4" /></Button>
@@ -107,6 +122,7 @@ export default function Browser() {
         <form className="flex-1 min-w-[220px]" onSubmit={(e) => { e.preventDefault(); go(input.trim()); }}>
           <Input data-testid="browser-url-input" value={input} onChange={(e) => setInput(e.target.value)} placeholder="https://your-app.com  — or pick a page your agents built" className="h-9 bg-white/[0.03] border-white/10 font-mono text-xs" />
         </form>
+        <Button size="sm" variant="ghost" onClick={takeShots} disabled={!target} title="Exactly what agents see: real headless-browser renders" data-testid="browser-screenshot-btn"><Camera className="h-3.5 w-3.5 mr-1" />Screenshot</Button>
         <Button size="sm" variant="ghost" onClick={pinPreview} disabled={!target || target.startsWith("project:")} title="Agents see this URL in every task" data-testid="browser-pin-preview"><Pin className="h-3.5 w-3.5 mr-1" />Set as project preview</Button>
       </div>
       <div className="flex flex-wrap items-center gap-3 mb-4 text-xs">
@@ -142,6 +158,21 @@ export default function Browser() {
           <Inspector sel={sel} onSelect={select} customCss={customCss} setCustomCss={setCustomCss} logs={logs} pid={pid} url={target?.startsWith("project:") ? toSrc(target) : target} />
         </div>
       </div>
+      <Dialog open={!!shots} onOpenChange={(o) => !o && setShots(null)}>
+        <DialogContent className="bg-[#10141D] border-white/10 text-slate-200 max-w-5xl max-h-[90vh] overflow-y-auto" data-testid="screenshot-dialog">
+          <DialogHeader><DialogTitle className="font-heading">What your agents see</DialogTitle></DialogHeader>
+          <p className="text-xs text-slate-400 -mt-2">Real renders from a headless browser. Agents automatically get these images (desktop and mobile) for every live URL or HTML page in their task, and they are saved to Files → /screenshots.</p>
+          {shots?.loading && <div className="flex items-center gap-2 text-sm text-slate-400 py-10"><Loader2 className="h-4 w-4 animate-spin" />Rendering desktop and mobile…</div>}
+          <div className="flex gap-4 items-start flex-wrap">
+            {shots?.items.map((s) => (
+              <figure key={s.dev} className={s.dev === "mobile" ? "w-[220px]" : "flex-1 min-w-[320px]"}>
+                <img src={s.src} alt={`${s.dev} screenshot`} className="w-full rounded-lg border border-white/10" data-testid={`screenshot-${s.dev}`} />
+                <figcaption className="text-[11px] text-slate-500 mt-1 capitalize">{s.dev} · {s.dev === "mobile" ? "390×844" : "1280×800"}</figcaption>
+              </figure>
+            ))}
+          </div>
+        </DialogContent>
+      </Dialog>
       <p className="text-[11px] text-slate-500 mt-3">Pages are loaded through your AgentOS server so they can be inspected. Scripts are off for external sites by default for safety; turn on "Run scripts" for single-page apps you trust. Local addresses (localhost) can't be reached from the server — use a tunnel URL.</p>
     </div>
   );

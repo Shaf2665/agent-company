@@ -6,7 +6,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone, timedelta
 import httpx
-from emergentintegrations.llm.chat import LlmChat, UserMessage, TextDelta, StreamDone
+from emergentintegrations.llm.chat import LlmChat, UserMessage, TextDelta, StreamDone, ImageContent
 from catalog import MODELS, ROLES, REVIEWED_ROLES, stages_for
 import storage
 import github
@@ -46,15 +46,19 @@ def chat_client(model_id, system, session):
         MODELS[model_id]["provider"], model_id)
 
 
-async def provider_complete(provider_id, model, system, prompt):
+async def provider_complete(provider_id, model, system, prompt, images=None):
     pv = await db.providers.find_one({"id": provider_id}, {"_id": 0})
     if not pv:
         raise RuntimeError("Custom provider not found")
     model = model if model and model != "default" else (pv.get("models") or [""])[0]
     headers = {"Authorization": f"Bearer {pv.get('api_key', '')}", "HTTP-Referer": "https://agentos.app", "X-Title": "AgentOS"}
+    content = [{"type": "text", "text": prompt}] + [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}"}} for b in images or []]
     async with httpx.AsyncClient(timeout=180) as h:
         r = await h.post(pv["base_url"].rstrip("/") + "/chat/completions", headers=headers,
-                         json={"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]})
+                         json={"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": content if images else prompt}]})
+        if images and r.status_code == 400:  # model without vision: retry text-only
+            r = await h.post(pv["base_url"].rstrip("/") + "/chat/completions", headers=headers,
+                             json={"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]})
     if r.status_code == 429 or "rate limit" in r.text.lower()[:300]:
         raise QuotaError(f"{pv['name']} rate/usage limit: {r.text[:150]}")
     if r.status_code >= 400:
@@ -66,15 +70,16 @@ class QuotaError(Exception):
     pass
 
 
-async def agent_complete(agent, system, prompt):
+async def agent_complete(agent, system, prompt, images=None):
     if agent.get("provider_id"):
-        return await provider_complete(agent["provider_id"], agent.get("model"), system, prompt)
-    return await llm_complete(agent.get("model"), system, prompt)
+        return await provider_complete(agent["provider_id"], agent.get("model"), system, prompt, images)
+    return await llm_complete(agent.get("model"), system, prompt, images)
 
 
-async def llm_complete(model_id, system, prompt):
+async def llm_complete(model_id, system, prompt, images=None):
     out = []
-    async for ev in chat_client(model_id, system, uid()).stream_message(UserMessage(text=prompt)):
+    msg = UserMessage(text=prompt, file_contents=[ImageContent(image_base64=b) for b in images]) if images else UserMessage(text=prompt)
+    async for ev in chat_client(model_id, system, uid()).stream_message(msg):
         if isinstance(ev, TextDelta):
             out.append(ev.content)
         elif isinstance(ev, StreamDone):
@@ -326,6 +331,16 @@ async def execute(task_id, agent_id, mode):
     try:
         prompt = await build_prompt(task, project, mode, agent)
         system = await system_for(agent)
+        images = []
+        from browser import task_urls
+        urls = task_urls(task, project)
+        if urls or "File:" in (task.get("output") or ""):
+            import shots
+            images, notes = await shots.capture_for(db, task, project, urls, storage, uid, iso, agent["name"])
+            if notes:
+                prompt += (f"\n\nSCREENSHOTS of the live pages (real headless-browser renders{', attached as images in this order' if images and agent.get('runtime') != 'connector' else ', saved in the project drive under .agentos/files/screenshots'}):\n{notes}\n"
+                           "Use them to judge layout, spacing, alignment, typography, color contrast, visual polish and mobile responsiveness. Point out concrete visual issues.")
+                await db.tasks.update_one({"id": task_id}, {"$push": {"checkpoints": {"at": iso(), "kind": "vision", "by": agent["name"], "text": notes}}})
         if agent.get("runtime") == "connector":
             await db.connector_jobs.insert_one({"id": uid(), "connector_id": agent["connector_id"], "task_id": task_id,
                                                 "agent_id": agent_id, "mode": mode, "vendor": agent["vendor"],
@@ -333,8 +348,8 @@ async def execute(task_id, agent_id, mode):
                                                 "project_id": project["id"], "status": "queued", "created_at": iso()})
             await activity("connector", f"Job for \"{task['title']}\" sent to {agent['name']}'s machine", agent_id, project["id"])
             return
-        out = await agent_complete(agent, system, prompt)
-        await record_usage(agent, est_tokens(system, prompt, out), agent.get("model"), mode, project["id"])
+        out = await agent_complete(agent, system, prompt, images)
+        await record_usage(agent, est_tokens(system, prompt, out) + 1100 * len(images), agent.get("model"), mode, project["id"])
         await finalize(task_id, agent_id, mode, out)
     except QuotaError as e:
         await db.tasks.update_one({"id": task_id}, {"$set": {"status": "review" if mode == "review" else "backlog", "assignee_id": None},

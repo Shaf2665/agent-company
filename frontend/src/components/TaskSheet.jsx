@@ -9,7 +9,7 @@ import { Textarea } from "./ui/textarea";
 import { AgentAvatar, RoleTag, TaskStatus } from "./common";
 import { Sel } from "../pages/Agents";
 
-const KIND = { output: "text-sky-300", review: "text-amber-300", handoff: "text-violet-300", owner: "text-emerald-300", escalation: "text-rose-300", error: "text-rose-400", partial: "text-violet-300" };
+const KIND = { output: "text-sky-300", review: "text-amber-300", handoff: "text-violet-300", owner: "text-emerald-300", escalation: "text-rose-300", error: "text-rose-400", partial: "text-violet-300", vision: "text-pink-300", consult: "text-sky-300" };
 
 export default function TaskSheet({ taskId, onClose, onChange }) {
   const { agents, byId } = useStore();

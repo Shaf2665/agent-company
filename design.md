@@ -39,6 +39,7 @@ Connector (single-file Python, stdlib only) on user machines / VMs
 | `catalog.py` | Static catalogs: models, vendors and plans, roles, SDLC/ADLC stages, provider presets, CLI model defaults |
 | `storage.py` | Object storage wrapper and `save_file()` (versioning plus commit record) |
 | `github.py` | Token lookup, code-block extraction, create/merge/close PR |
+| `shots.py` | Headless Chromium (Playwright) screenshots: shared browser, lazy install, private-host request guard, `capture_for()` attaches desktop+mobile JPEGs to agent prompts and saves them to `/screenshots` |
 | `browser.py` | Agent Browser: SSRF-guarded page proxy (same-origin for inspection), project-drive page serving, page snapshots for agent vision, owner→agent UI change requests |
 | `connector_agent.py` | Downloadable runner: CLI execution, file sync-back, Shared Brain import/export, live watch, preview, undo |
 
@@ -64,7 +65,7 @@ Connector (single-file Python, stdlib only) on user machines / VMs
 6. **Quota & cooldown:** usage is estimated (chars/4), and `quota_used ≥ limit` triggers cooldown. Unfinished tasks are handed off with a checkpoint note, then restored automatically at `reset_at`.
 7. **Collaboration protocol in agent output:** `MEMORY: fact` saves to shared memory, `ASK @Name: q` sends a peer consult, `ESCALATE: q` → CEO triage → Owner. In chat, `TASK: title | role` creates a task, and the CEO can use `ASSIGN: title | role | Agent`.
 8. **Connector protocol:** heartbeat (6s) returns flags `import/export/preview/undo`. Poll returns a job (prompt, shared bundle, visible files). The result can report `limit_hit`, which triggers cooldown. Changed files go back through `/connector/upload`.
-9. **Agent Browser:** pages are proxied (`/api/browser/proxy`) or served from the drive (`/api/browser/project/{pid}/{path}`) on the dashboard's origin. The React inspector reads the iframe DOM directly (selector, computed styles, live edits, console). **Send to agent** creates a task with the selector, the HTML and a before → after style diff. Agents get a `LIVE PREVIEW` snapshot (title, headings, text, colors, fonts, CSS variables) of each URL in their task and of the project `preview_url`. Code blocks in deliverables marked `File: path` are saved as real drive files, so they can be previewed.
+9. **Agent Browser:** pages are proxied (`/api/browser/proxy`) or served from the drive (`/api/browser/project/{pid}/{path}`) on the dashboard's origin. The React inspector reads the iframe DOM directly (selector, computed styles, live edits, console). **Send to agent** creates a task with the selector, the HTML and a before → after style diff. Agents get a `LIVE PREVIEW` snapshot (title, headings, text, colors, fonts, CSS variables) of each URL in their task and of the project `preview_url`. Code blocks in deliverables marked `File: path` are saved as real drive files, so they can be previewed. Before each work or review call, `shots.capture_for` renders up to 3 screenshots (first URL desktop+mobile, then a second URL or the agent's own HTML page) and passes them as `ImageContent` to vision models, or as `image_url` parts to custom providers, with a text-only retry.
 10. **Shared Brain sync:**
    - Import from every CLI's native config (deduped by kind+name).
    - Export into each CLI's format, inside marked blocks, with `.agentos.bak` backups.
