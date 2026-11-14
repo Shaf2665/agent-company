@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Brain as BrainIcon, Plus, Trash2, Wand2, Puzzle, Server, Copy } from "lucide-react";
+import { useRef, useState } from "react";
+import { Brain as BrainIcon, Plus, Trash2, Wand2, Puzzle, Server, Copy, RefreshCw, Download as Pull, Upload as Push, FileUp, Laptop } from "lucide-react";
 import { toast } from "sonner";
 import { api, timeAgo, usePoll } from "../lib/api";
 import { Button } from "../components/ui/button";
@@ -41,6 +41,58 @@ function AddForm({ kind, scope, onDone }) {
   );
 }
 
+const SRC = { claude_code: "Claude Code", codex: "Codex", cursor: "Cursor", antigravity: "Gemini/Antigravity", opencode: "OpenCode", import: "Uploaded file" };
+
+function SyncPanel({ reload }) {
+  const [st, reloadSt] = usePoll("/brain/sync-status", 5000);
+  const [busy, setBusy] = useState(false);
+  const file = useRef(null);
+  const sync = async (pull, push, label) => {
+    const r = await api.post("/brain/sync", { pull, push });
+    if (!r.data.connectors) return toast.error("Connect a machine first (Connectors page) — or upload config files instead");
+    toast.success(`${label} requested on ${r.data.connectors} machine(s). It runs within ~20 seconds.`);
+    reloadSt();
+  };
+  const upload = async (e) => {
+    const fd = new FormData();
+    [...e.target.files].forEach((f) => fd.append("files", f));
+    setBusy(true);
+    try { const r = await api.post("/resources/import-files", fd); toast.success(`Found ${r.data.found} items — ${r.data.added} added, ${r.data.updated} updated`); reload(); }
+    catch (err) { toast.error("Import failed"); }
+    setBusy(false); e.target.value = "";
+  };
+  const cs = st?.connectors || [];
+  return (
+    <Card className="p-6 mb-8" data-testid="brain-sync-panel">
+      <div className="flex flex-col lg:flex-row lg:items-center gap-4">
+        <div className="flex-1">
+          <div className="font-heading text-slate-100 flex items-center gap-2"><RefreshCw className="h-4 w-4 text-sky-400" />Sync with your coding agents</div>
+          <p className="text-sm text-slate-400 mt-1 max-w-2xl">Already set up memory, skills, plugins or MCP servers in Claude Code, Codex, Cursor, Gemini/Antigravity or OpenCode? <b className="text-slate-200">Import</b> them here once, then <b className="text-slate-200">push</b> the merged set into every CLI on your machines. Your originals are kept, and each changed file is backed up first.</p>
+        </div>
+        <div className="flex gap-2 flex-wrap">
+          <Button variant="secondary" onClick={() => sync(true, false, "Import")} data-testid="brain-import-btn"><Pull className="h-4 w-4 mr-1" />Import from agents</Button>
+          <Button variant="secondary" onClick={() => sync(false, true, "Push")} data-testid="brain-push-btn"><Push className="h-4 w-4 mr-1" />Push to all agents</Button>
+          <Button onClick={() => sync(true, true, "Full sync")} className="bg-sky-500 hover:bg-sky-400 text-white" data-testid="brain-sync-all-btn"><RefreshCw className="h-4 w-4 mr-1" />Sync everywhere</Button>
+        </div>
+      </div>
+      <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3 mt-5">
+        {cs.map((c) => (
+          <div key={c.id} className="p-3 rounded-lg bg-white/[0.02] border border-white/5 text-xs" data-testid={`brain-sync-connector-${c.id}`}>
+            <div className="flex items-center gap-2 text-sm text-slate-200"><Laptop className="h-3.5 w-3.5" />{c.name}<span className={`ml-auto text-[10px] ${c.online ? "text-emerald-300" : "text-slate-500"}`}>{c.online ? "online" : "offline"}</span></div>
+            <div className="text-slate-500 mt-1.5">Import: {c.last_import ? `${timeAgo(c.last_import.at)} · ${c.last_import.added} new, ${c.last_import.updated} updated${c.last_import.sources?.length ? ` · ${c.last_import.sources.join(", ")}` : ""}` : "never"}{c.import_requested ? " · pending…" : ""}</div>
+            <div className="text-slate-500 mt-0.5">Push: {c.last_export ? `${timeAgo(c.last_export.at)} → ${c.last_export.written.join(", ") || "no CLIs found"}` : "never"}{c.export_requested ? " · pending…" : ""}</div>
+          </div>
+        ))}
+        <button onClick={() => file.current.click()} disabled={busy} className="p-3 rounded-lg border border-dashed border-white/10 text-left text-xs text-slate-400 hover:border-sky-500/40 lift" data-testid="brain-import-files-btn">
+          <div className="flex items-center gap-2 text-sm text-slate-200"><FileUp className="h-3.5 w-3.5" />{busy ? "Importing…" : "No connector? Upload config files"}</div>
+          <div className="mt-1.5">CLAUDE.md, AGENTS.md, GEMINI.md, SKILL.md, .claude.json, .mcp.json, mcp.json, settings.json, config.toml, installed_plugins.json</div>
+        </button>
+        <input ref={file} type="file" multiple hidden onChange={upload} data-testid="brain-import-files-input" />
+      </div>
+    </Card>
+  );
+}
+
 function Item({ r, projects, reload }) {
   const toggle = async (enabled) => { await api.patch(`/resources/${r.id}`, { enabled }); reload(); };
   const del = async () => { await api.delete(`/resources/${r.id}`); reload(); };
@@ -51,7 +103,7 @@ function Item({ r, projects, reload }) {
         {r.kind !== "memory" && <div className="text-sm text-slate-100 font-medium">{r.name}</div>}
         <div className="text-sm text-slate-300 prose-out mt-0.5 line-clamp-6">{r.content}</div>
         {r.kind === "mcp" && <div className="text-[11px] font-mono text-slate-500 mt-1 truncate">{cfg.url || `${cfg.command} ${(cfg.args || []).join(" ")}`}</div>}
-        <div className="text-[11px] text-slate-500 mt-2">{r.project_id ? projects[r.project_id] || "project" : "All projects"} · by {r.created_by} · v{r.version} · {timeAgo(r.updated_at)}</div>
+        <div className="text-[11px] text-slate-500 mt-2 flex flex-wrap items-center gap-1.5">{r.source && <span className="px-1.5 py-0.5 rounded bg-violet-500/10 text-violet-300" data-testid={`resource-source-${r.id}`}>from {SRC[r.source] || r.source}</span>}{r.project_id ? projects[r.project_id] || "project" : "All projects"} · by {r.created_by} · v{r.version} · {timeAgo(r.updated_at)}</div>
       </div>
       <Switch checked={r.enabled !== false} onCheckedChange={toggle} data-testid={`resource-toggle-${r.id}`} />
       <button aria-label="Delete" onClick={del} className="text-slate-500 hover:text-rose-400" data-testid={`resource-delete-${r.id}`}><Trash2 className="h-4 w-4" /></button>
@@ -74,6 +126,7 @@ export default function Brain() {
         <Sel testid="brain-scope-select" className="w-52" value={scope} onChange={setScope} items={[["all", "Company-wide"], ...(projects || []).map((p) => [p.id, `Project: ${p.name}`])]} />
         <Button variant="secondary" onClick={copyBundle} data-testid="copy-bundle-btn"><Copy className="h-4 w-4 mr-1" />Copy AGENTS.md</Button>
       </PageHeader>
+      <SyncPanel reload={reload} />
       <Tabs defaultValue="memory">
         <TabsList className="bg-white/[0.03] border border-white/5">
           {Object.entries(KINDS).map(([k, v]) => <TabsTrigger key={k} value={k} data-testid={`brain-tab-${k}`}><v.icon className="h-3.5 w-3.5 mr-1.5" />{v.label} ({(res || []).filter((r) => r.kind === k).length})</TabsTrigger>)}

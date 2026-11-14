@@ -103,6 +103,122 @@ async def resource_bundle(project_id: Optional[str] = None):
     return bundle_files(await db().resources.find(q, P).to_list(500))
 
 
+SOURCE_LABEL = {"claude_code": "Claude Code", "codex": "Codex", "cursor": "Cursor", "antigravity": "Gemini/Antigravity",
+                "opencode": "OpenCode", "import": "uploaded file"}
+
+
+async def upsert_items(items, origin):
+    """Merges imported memory/skills/plugins/MCP into the company-wide Shared Brain. Dedupes by kind+name (memory by text)."""
+    added = updated = 0
+    for it in items[:600]:
+        kind = it.get("kind")
+        if kind not in RESOURCE_KINDS or not (it.get("name") or it.get("content")):
+            continue
+        content = (it.get("content") or "")[:8000]
+        q = {"kind": kind, "project_id": None}
+        q.update({"content": content} if kind == "memory" else {"name": {"$regex": f"^{re.escape(it['name'][:120])}$", "$options": "i"}})
+        cur = await db().resources.find_one(q, P)
+        if cur:
+            if kind != "memory" and (cur.get("content") != content or cur.get("config") != (it.get("config") or {})):
+                await db().resources.update_one({"id": cur["id"]}, {"$set": {"content": content, "config": it.get("config") or {}, "updated_at": iso()},
+                                                                   "$inc": {"version": 1}})
+                updated += 1
+            continue
+        src = it.get("source", "import")
+        await db().resources.insert_one({"id": uid(), "kind": kind, "project_id": None, "name": it.get("name", content[:60])[:120],
+                                         "content": content, "config": it.get("config") or {}, "enabled": True, "source": src,
+                                         "created_by": f"Imported from {SOURCE_LABEL.get(src, src)}{f' ({origin})' if origin else ''}",
+                                         "version": 1, "created_at": iso(), "updated_at": iso()})
+        added += 1
+    return added, updated
+
+
+async def export_bundle():
+    res = await db().resources.find({"project_id": None, "enabled": {"$ne": False}}, P).to_list(1000)
+    pick = lambda k: [{"name": r["name"], "content": r["content"], "source": r.get("source")} for r in res if r["kind"] == k]  # noqa: E731
+    return {"memory": pick("memory"), "skills": pick("skill"), "plugins": pick("plugin"),
+            "mcp": {r["name"]: r.get("config") or {} for r in res if r["kind"] == "mcp"}}
+
+
+class ConnTok(BaseModel):
+    token: str
+    items: list = []
+    written: list = []
+
+
+async def _conn(token):
+    c = await db().connectors.find_one({"token": token}, P)
+    if not c:
+        raise HTTPException(401, "Invalid connector token")
+    return c
+
+
+@router.post("/connector/import")
+async def connector_import(body: ConnTok):
+    c = await _conn(body.token)
+    added, updated = await upsert_items(body.items, c.get("machine") or c["name"])
+    srcs = sorted({SOURCE_LABEL.get(i.get("source"), i.get("source")) for i in body.items if i.get("source")})
+    await db().connectors.update_one({"id": c["id"]}, {"$set": {"import_requested": False,
+                                                               "last_import": {"at": iso(), "found": len(body.items), "added": added, "updated": updated, "sources": srcs}}})
+    if added or updated:
+        await activity("shared", f"Imported {added} new / {updated} updated item(s) into the Shared Brain from {', '.join(srcs)} on {c.get('machine') or c['name']}")
+    return {"added": added, "updated": updated}
+
+
+@router.post("/connector/export")
+async def connector_export(body: ConnTok):
+    c = await _conn(body.token)
+    await db().connectors.update_one({"id": c["id"]}, {"$set": {"export_requested": False}})
+    return {"bundle": await export_bundle()}
+
+
+@router.post("/connector/exported")
+async def connector_exported(body: ConnTok):
+    c = await _conn(body.token)
+    await db().connectors.update_one({"id": c["id"]}, {"$set": {"last_export": {"at": iso(), "written": body.written}}})
+    await activity("shared", f"Shared Brain pushed to {', '.join(body.written) or 'no CLIs'} on {c.get('machine') or c['name']}")
+    return {"ok": True}
+
+
+class SyncIn(BaseModel):
+    pull: bool = True
+    push: bool = True
+    connector_id: Optional[str] = None
+
+
+@router.post("/brain/sync")
+async def brain_sync(body: SyncIn):
+    q = {"id": body.connector_id} if body.connector_id else {}
+    upd = {}
+    if body.pull:
+        upd["import_requested"] = True
+    if body.push:
+        upd["export_requested"] = True
+    r = await db().connectors.update_many(q, {"$set": upd})
+    return {"connectors": r.matched_count}
+
+
+@router.get("/brain/sync-status")
+async def brain_sync_status():
+    cs = await db().connectors.find({}, {"_id": 0, "token": 0}).to_list(100)
+    for c in cs:
+        c["online"] = bool(c.get("last_seen") and (engine.now() - engine.parse(c["last_seen"])).total_seconds() < engine.CONNECTOR_ONLINE_SECS)
+    counts = {k: await db().resources.count_documents({"kind": k, "project_id": None}) for k in RESOURCE_KINDS}
+    return {"connectors": cs, "counts": counts}
+
+
+@router.post("/resources/import-files")
+async def import_files(files: List[UploadFile] = File(...)):
+    from connector_agent import parse_named_file
+    items = []
+    for f in files[:30]:
+        text = (await f.read())[:2_000_000].decode("utf-8", "ignore")
+        items += parse_named_file(f.filename or "file", text)
+    added, updated = await upsert_items(items, "")
+    await activity("shared", f"Owner imported {added} new / {updated} updated item(s) from {len(files)} config file(s)")
+    return {"found": len(items), "added": added, "updated": updated}
+
+
 # ---------- files & folders ----------
 class FolderIn(BaseModel):
     path: str

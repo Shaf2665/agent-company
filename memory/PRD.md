@@ -25,5 +25,6 @@ Upgrade 2: native Hermes Agent, OpenClaw and other agents; agent collaboration; 
 - DONE 2026-11: Drag-and-drop Kanban (native HTML5 DnD → PATCH /tasks/{id})
 - DONE 2026-11: Two-way file sync (connector snapshots workdir before/after each job, uploads changed files ≤10MB via /api/connector/upload; drive files return to their folder, others go to /workspace; --no-sync-back flag)
 - DONE 2026-11: Merge approvals (each agent PR creates a "merge" approval; approve = squash-merge + delete branch, close = close PR with comment + optional rework task; failures keep approval pending)
+- DONE 2026-11: Agent config sync (connector scan_local imports ~/.claude CLAUDE.md/skills/commands/plugins/.claude.json MCP, ~/.codex AGENTS.md+config.toml, ~/.cursor/mcp.json, ~/.gemini GEMINI.md+settings.json, ~/.config/opencode → /api/connector/import (dedupe kind+name); export_global writes merged Shared Brain into each CLI's native global config in marked blocks with .agentos.bak backups; Brain page Sync panel (import / push / sync everywhere via heartbeat flags), config-file upload import, source badges; --auto-sync / --no-import flags)
 - P1: auth/multi-user (Emergent-managed) if shared beyond owner
 - P2: email notifications for escalations; agent evaluation scoring trends; drag-and-drop Kanban

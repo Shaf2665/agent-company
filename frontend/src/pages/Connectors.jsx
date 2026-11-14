@@ -25,7 +25,7 @@ export default function Connectors() {
       <Card className="p-6 mb-8">
         <div className="text-[10px] font-mono uppercase tracking-widest text-slate-500 mb-4">How it works — 4 steps</div>
         <ol className="grid md:grid-cols-4 gap-4 text-sm">
-          {[["Install & sign in", "Install the CLIs you use (claude, codex, cursor-agent, gemini) and sign in once on that machine."], ["Create a connector", "Name it below. You get a private token."], ["Run the script", "Download the connector (Python 3, no extra installs) and run the command shown."], ["Switch agents", "In AI Team → Edit, set an agent to \"Real CLI on <machine>\". Files the agent changes sync back to the project drive (use --no-sync-back to turn off)."]].map(([t, d], i) => (
+          {[["Install & sign in", "Install the CLIs you use (claude, codex, cursor-agent, gemini) and sign in once on that machine."], ["Create a connector", "Name it below. You get a private token."], ["Run the script", "Download the connector (Python 3, no extra installs) and run the command shown."], ["Switch agents", "In AI Team → Edit, set an agent to \"Real CLI on <machine>\". Files the agent changes sync back to the project drive (use --no-sync-back to turn off). On start it also imports your existing CLI memory, skills, plugins & MCP servers into the Shared Brain (add --auto-sync to keep every CLI in sync every 15 min)."]].map(([t, d], i) => (
             <li key={t} className="p-4 rounded-lg bg-white/[0.02] border border-white/5"><div className="font-mono text-sky-400 text-xs">0{i + 1}</div><div className="text-slate-100 mt-1">{t}</div><div className="text-xs text-slate-400 mt-1">{d}</div></li>
           ))}
         </ol>
