@@ -7,10 +7,11 @@ export function StoreProvider({ children }) {
   const [meta, setMeta] = useState(null);
   const [agents, reloadAgents] = usePoll("/agents", 4000);
   const [ws, reloadWs] = usePoll("/workspace", 30000);
+  const [providers, reloadProviders] = usePoll("/providers", 30000);
   useEffect(() => { api.get("/meta").then((r) => setMeta(r.data)); }, []);
   const byId = Object.fromEntries((agents || []).map((a) => [a.id, a]));
   return (
-    <Ctx.Provider value={{ meta, agents: agents || [], byId, reloadAgents, ws, reloadWs }}>
+    <Ctx.Provider value={{ meta, agents: agents || [], byId, reloadAgents, ws, reloadWs, providers: providers || [], reloadProviders }}>
       {children}
     </Ctx.Provider>
   );

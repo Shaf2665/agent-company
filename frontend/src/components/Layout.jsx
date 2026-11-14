@@ -1,5 +1,5 @@
 import { NavLink, Outlet, useLocation } from "react-router-dom";
-import { LayoutGrid, FolderKanban, Columns3, MessagesSquare, Users, Gauge, Inbox, Activity, PlugZap, Settings, Sparkles } from "lucide-react";
+import { LayoutGrid, FolderKanban, Columns3, MessagesSquare, Users, Gauge, Inbox, Activity, PlugZap, Settings, Sparkles, Brain, FolderOpen, KeyRound, Crown } from "lucide-react";
 import { usePoll } from "../lib/api";
 import { useStore } from "../lib/store";
 import { StatusDot } from "./common";
@@ -10,10 +10,13 @@ const NAV = [
   { to: "/board", icon: Columns3, label: "Task Board" },
   { to: "/chat", icon: MessagesSquare, label: "Team Chat" },
   { to: "/agents", icon: Users, label: "AI Team" },
+  { to: "/brain", icon: Brain, label: "Shared Brain" },
+  { to: "/files", icon: FolderOpen, label: "Files" },
   { to: "/approvals", icon: Inbox, label: "Approvals", badge: true },
   { to: "/usage", icon: Gauge, label: "Usage & Quotas" },
   { to: "/activity", icon: Activity, label: "Activity Log" },
   { to: "/connectors", icon: PlugZap, label: "Connectors" },
+  { to: "/providers", icon: KeyRound, label: "AI Providers" },
   { to: "/settings", icon: Settings, label: "Settings" },
 ];
 
@@ -44,7 +47,7 @@ function Sidebar() {
       <div className="px-3 mt-2 space-y-0.5 overflow-y-auto flex-1">
         {agents.map((a) => (
           <NavLink to="/agents" key={a.id} className="flex items-center gap-2.5 px-3 py-1.5 rounded-lg text-[13px] text-slate-400 hover:bg-white/[0.03]">
-            <StatusDot status={a.status} /><span className="truncate">{a.name}</span>
+            <StatusDot status={a.status} /><span className="truncate">{a.name}</span>{ws?.ceo_id === a.id && <Crown className="h-3 w-3 text-amber-300" aria-label="CEO" />}
           </NavLink>
         ))}
       </div>

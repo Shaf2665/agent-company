@@ -1,6 +1,9 @@
+import { useState } from "react";
 import { Link } from "react-router-dom";
-import { ArrowUpRight, Lightbulb, Inbox, Bot, ListTodo, Coins } from "lucide-react";
-import { fmt, timeAgo, usePoll } from "../lib/api";
+import { ArrowUpRight, Lightbulb, Inbox, Bot, ListTodo, Coins, Crown } from "lucide-react";
+import { toast } from "sonner";
+import { api, fmt, timeAgo, usePoll } from "../lib/api";
+import { Button } from "../components/ui/button";
 import { useStore } from "../lib/store";
 import { AgentAvatar, Card, QuotaBar, StatusDot } from "../components/common";
 
@@ -28,6 +31,30 @@ export function ActivityFeed({ items, byId }) {
   );
 }
 
+function CeoCard({ agents }) {
+  const { ws } = useStore();
+  const [busy, setBusy] = useState(false);
+  const ceo = agents.find((a) => a.id === ws?.ceo_id);
+  const report = async () => {
+    setBusy(true);
+    try { await api.post("/ceo/report"); toast.success("Report posted in #general"); } catch (e) { toast.error("Report failed"); }
+    setBusy(false);
+  };
+  return (
+    <Card className="p-6 flex items-center gap-4" data-testid="ceo-card">
+      <Crown className="h-5 w-5 text-amber-300 shrink-0" />
+      {ceo ? <>
+        <AgentAvatar agent={ceo} size={32} />
+        <div className="flex-1"><div className="text-sm text-slate-100">{ceo.name} is your CEO</div><div className="text-xs text-slate-500">Plans stages, delegates work and resolves escalations before they reach you.</div></div>
+        <Button size="sm" disabled={busy} onClick={report} className="bg-amber-500/15 text-amber-200 hover:bg-amber-500/25" data-testid="ceo-report-btn">{busy ? "Writing…" : "Get status report"}</Button>
+      </> : <>
+        <div className="flex-1"><div className="text-sm text-slate-100">No AI CEO yet</div><div className="text-xs text-slate-500">Appoint any agent as CEO to manage and delegate across the team.</div></div>
+        <Link to="/agents"><Button size="sm" variant="secondary" data-testid="appoint-ceo-link">Appoint CEO</Button></Link>
+      </>}
+    </Card>
+  );
+}
+
 export default function Overview() {
   const { ws, byId } = useStore();
   const [o] = usePoll("/overview", 4000);
@@ -50,6 +77,7 @@ export default function Overview() {
       </div>
       <div className="grid xl:grid-cols-12 gap-6">
         <div className="xl:col-span-7 space-y-6">
+          <CeoCard agents={o.agents} />
           <Card className="p-6" data-testid="recommendations">
             <div className="flex items-center gap-2 text-sm text-slate-200 mb-4"><Lightbulb className="h-4 w-4 text-amber-400" />Recommended next steps</div>
             {o.recommendations.length ? o.recommendations.map((r, i) => (

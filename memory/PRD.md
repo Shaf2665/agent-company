@@ -1,0 +1,26 @@
+# AgentOS Dashboard — PRD
+
+## Original problem statement
+AgentOS: a virtual AI software company where the owner manages coding agents (Claude Code, Codex, Cursor, Antigravity, …) as employees with roles. The app covers orchestration (by capability, availability, workload and quota), usage limits with cooldown and handoff, per-agent model config, SDLC and ADLC workflows, approvals, Slack-like chat, a Kanban board, analytics, Git, activity logs, real CLI integrations, and a premium dark UI.
+Upgrade 2: native Hermes Agent, OpenClaw and other agents; agent collaboration; shared memory, skills, plugins and MCP servers (top priority); file and media storage with folder assignment and shared history; custom AI providers (OpenRouter, free tiers); AI CEO; per-agent provider and model selection; portability.
+
+## Architecture
+- Backend: FastAPI. Files: `server.py` (core API), `engine.py` (orchestrator loop, LLM, collaboration, CEO), `ext.py` (resources, files, providers, CEO API), `storage.py` (Emergent Object Storage), `catalog.py` (vendors, models, roles, stages, provider presets), `connector_agent.py` (downloadable runner for local machines and VMs).
+- LLMs: Emergent key covers Claude Opus 5.5, Claude Sonnet 5.5 and GPT 6 Luna. Custom providers use any OpenAI-compatible `/chat/completions` endpoint.
+- Frontend: React + shadcn. Pages: Overview, Projects, ProjectDetail, Board, Chat, Agents, Shared Brain, Files, Approvals, Usage, Activity, Connectors, AI Providers, Settings, Onboarding.
+- There is no login (single-owner workspace).
+
+## Implemented
+- 2026-11 MVP: onboarding wizard; orchestrator (atomic task claims, max 3 in parallel, explained assignment reasons); peer review loop; stage gates and approvals; escalations; cooldown and handoff with checkpoints; quota reset; SSE team chat with tasks created from chat; Kanban; usage charts; GitHub read (public repos, or with GITHUB_TOKEN); connector for real CLIs.
+- 2026-11 Upgrade:
+  - Shared Brain (memory, skills, plugins, MCP), scoped company-wide or per project and injected into every prompt. Connectors write AGENTS.md, CLAUDE.md, GEMINI.md, .mcp.json and .cursor/mcp.json into the workdir.
+  - Agents add shared memory with `MEMORY:` lines and consult teammates with `ASK @Name:`.
+  - Files: object storage, folders assigned to agents, versioning, commit history, image previews. Deliverables are saved automatically to /deliverables.
+  - Custom providers: presets, model discovery, connection test, keys masked in responses.
+  - AI CEO: plans stages, answers in #general, delegates with `ASSIGN:`, triages escalations before they reach the owner, and writes status reports.
+  - New vendors: Hermes, OpenClaw, OpenCode, Aider, API agent. Each CLI command can be overridden with `AGENTOS_CMD_<VENDOR>`.
+
+## Backlog
+- P1: real GitHub write (branches/PRs per task) using a token; connector uploads changed files back
+- P1: auth/multi-user (Emergent-managed) if shared beyond owner
+- P2: email notifications for escalations; agent evaluation scoring trends; drag-and-drop Kanban

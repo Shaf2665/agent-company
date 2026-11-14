@@ -8,14 +8,18 @@ import argparse
 import json
 import os
 import platform
+import shlex
+import urllib.parse
 import shutil
 import subprocess
 import time
 import urllib.request
 
-CLIS = {"claude_code": ["claude"], "codex": ["codex"], "cursor": ["cursor-agent"], "antigravity": ["gemini", "antigravity"]}
+CLIS = {"claude_code": ["claude"], "codex": ["codex"], "cursor": ["cursor-agent"], "antigravity": ["gemini", "antigravity"],
+        "hermes": ["hermes"], "openclaw": ["openclaw"], "opencode": ["opencode"], "aider": ["aider"]}
 DEFAULT_MODELS = {"claude_code": ["default", "opus", "sonnet", "haiku"], "codex": ["default", "gpt-5.5", "gpt-5.4"],
-                  "cursor": ["default", "auto"], "antigravity": ["default", "gemini-2.5-pro", "gemini-2.5-flash"]}
+                  "cursor": ["default", "auto"], "antigravity": ["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+                  "hermes": ["default"], "openclaw": ["default"], "opencode": ["default"], "aider": ["default", "sonnet", "gpt-5"]}
 LIMIT_WORDS = ["usage limit", "rate limit", "quota", "limit reached", "too many requests", "429"]
 
 
@@ -41,6 +45,17 @@ def detect():
 
 def command(vendor, exe, model, prompt):
     m = model if model and model != "default" else None
+    tpl = os.environ.get(f"AGENTOS_CMD_{vendor.upper()}")  # e.g. 'mycli run --model {model} {prompt}'
+    if tpl:
+        return [x.replace("{prompt}", prompt).replace("{model}", m or "") for x in shlex.split(tpl)]
+    if vendor == "hermes":
+        return [exe, "chat", "-q", prompt] + (["-m", m] if m else [])
+    if vendor == "openclaw":
+        return [exe, "agent", "--local", "--message", prompt]
+    if vendor == "opencode":
+        return [exe, "run"] + (["-m", m] if m else []) + [prompt]
+    if vendor == "aider":
+        return [exe, "--message", prompt, "--yes-always", "--no-pretty"] + (["--model", m] if m else [])
     if vendor == "claude_code":
         return [exe, "-p", prompt, "--output-format", "text"] + (["--model", m] if m else [])
     if vendor == "codex":
@@ -48,6 +63,27 @@ def command(vendor, exe, model, prompt):
     if vendor == "cursor":
         return [exe, "-p", prompt, "--output-format", "text"] + (["--model", m] if m else [])
     return [exe, "-p", prompt] + (["-m", m] if m else [])
+
+
+def sync(server, token, workdir, job):
+    """Writes the shared memory/skills/MCP bundle and the project's shared files so every CLI sees the same context."""
+    for rel, text in (job.get("bundle") or {}).items():
+        path = os.path.join(workdir, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    cache = os.path.join(workdir, ".agentos", "files")
+    for f in job.get("files") or []:
+        dest = os.path.join(cache, f["folder"].strip("/"), f["name"])
+        stamp = dest + ".v"
+        if os.path.exists(stamp) and open(stamp).read() == str(f["version"]):
+            continue
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        url = server.rstrip("/") + f"/api/connector/files/{f['id']}?token=" + urllib.parse.quote(token)
+        with urllib.request.urlopen(url, timeout=60) as r, open(dest, "wb") as out:
+            out.write(r.read())
+        with open(stamp, "w") as fh:
+            fh.write(str(f["version"]))
 
 
 def main():
@@ -75,6 +111,7 @@ def main():
                 post(a.server, "/connector/result", {"token": a.token, "job_id": job["id"], "ok": False,
                                                      "output": f"CLI for {job['vendor']} is not installed on this machine"})
                 continue
+            sync(a.server, a.token, a.workdir, job)
             print(f"[agentos] running {job['vendor']} for task {job['task_id']}")
             try:
                 p = subprocess.run(command(job["vendor"], cli["exe"], job.get("model"), job["prompt"]), cwd=a.workdir,

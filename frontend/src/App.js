@@ -15,6 +15,9 @@ import Usage from "./pages/Usage";
 import ActivityPage from "./pages/Activity";
 import Connectors from "./pages/Connectors";
 import SettingsPage from "./pages/Settings";
+import Brain from "./pages/Brain";
+import Files from "./pages/Files";
+import Providers from "./pages/Providers";
 
 function Gate() {
   const { ws, meta } = useStore();
@@ -35,6 +38,9 @@ function Gate() {
         <Route path="activity" element={<ActivityPage />} />
         <Route path="connectors" element={<Connectors />} />
         <Route path="settings" element={<SettingsPage />} />
+        <Route path="brain" element={<Brain />} />
+        <Route path="files" element={<Files />} />
+        <Route path="providers" element={<Providers />} />
         <Route path="*" element={<Navigate to="/" />} />
       </Route>
     </Routes>

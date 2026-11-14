@@ -5,8 +5,10 @@ import uuid
 import asyncio
 import logging
 from datetime import datetime, timezone, timedelta
+import httpx
 from emergentintegrations.llm.chat import LlmChat, UserMessage, TextDelta, StreamDone
 from catalog import MODELS, ROLES, REVIEWED_ROLES, stages_for
+import storage
 
 log = logging.getLogger("agentos.engine")
 MAX_PARALLEL = 3
@@ -41,6 +43,32 @@ def chat_client(model_id, system, session):
     model_id = model_id if model_id in MODELS else "claude-sonnet-5-5"
     return LlmChat(api_key=os.environ["EMERGENT_LLM_KEY"], session_id=session, system_message=system).with_model(
         MODELS[model_id]["provider"], model_id)
+
+
+async def provider_complete(provider_id, model, system, prompt):
+    pv = await db.providers.find_one({"id": provider_id}, {"_id": 0})
+    if not pv:
+        raise RuntimeError("Custom provider not found")
+    model = model if model and model != "default" else (pv.get("models") or [""])[0]
+    headers = {"Authorization": f"Bearer {pv.get('api_key', '')}", "HTTP-Referer": "https://agentos.app", "X-Title": "AgentOS"}
+    async with httpx.AsyncClient(timeout=180) as h:
+        r = await h.post(pv["base_url"].rstrip("/") + "/chat/completions", headers=headers,
+                         json={"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]})
+    if r.status_code == 429 or "rate limit" in r.text.lower()[:300]:
+        raise QuotaError(f"{pv['name']} rate/usage limit: {r.text[:150]}")
+    if r.status_code >= 400:
+        raise RuntimeError(f"{pv['name']} error {r.status_code}: {r.text[:200]}")
+    return (r.json()["choices"][0]["message"].get("content") or "").strip()
+
+
+class QuotaError(Exception):
+    pass
+
+
+async def agent_complete(agent, system, prompt):
+    if agent.get("provider_id"):
+        return await provider_complete(agent["provider_id"], agent.get("model"), system, prompt)
+    return await llm_complete(agent.get("model"), system, prompt)
 
 
 async def llm_complete(model_id, system, prompt):
@@ -206,22 +234,76 @@ async def tick():
         asyncio.create_task(execute(t["id"], agent["id"], mode))
 
 
-def work_system(agent, comp):
+async def ceo():
+    ws = await db.workspace.find_one({"id": "main"}, {"_id": 0, "ceo_id": 1}) or {}
+    return await db.agents.find_one({"id": ws.get("ceo_id")}, {"_id": 0}) if ws.get("ceo_id") else None
+
+
+def work_system(agent, comp, is_ceo=False):
     r = ROLES[agent["role"]]
-    return (f"You are {agent['name']}, the {r['label']} at {comp}, a software company staffed by AI agents. "
-            f"Your duty: {r['duty']} You report to the {r['reports_to']}. Work like a senior professional. "
+    title = f"CEO (and {r['label']})" if is_ceo else r["label"]
+    boss = "the human owner" if is_ceo else ("the CEO" if comp.endswith("*") else f"the {r['reports_to']}")
+    return (f"You are {agent['name']}, the {title} at {comp.rstrip('*')}, a software company staffed by AI agents. "
+            f"Your duty: {r['duty']} You report to {boss}. Work like a senior professional. "
             "Deliver concrete, well-structured output in Markdown, under 450 words. "
+            "Collaboration tools (put each on its own line at the END of your reply): "
+            "'MEMORY: <fact>' saves a durable fact/decision to the team's shared project memory; "
+            "'ASK @Name: <question>' asks a teammate, whose answer is shared with the whole team. "
+            "Follow the shared SKILLS and use the shared PLUGINS/MCP tools listed in context. "
             "Only if a decision truly needs the human owner (budget, credentials, scope change, irreversible action), "
             "reply with a single line starting with 'ESCALATE:' followed by your question.")
 
 
-async def build_prompt(task, project, mode):
+async def system_for(agent):
+    c = await ceo()
+    comp = await company()
+    return work_system(agent, comp + ("*" if c and c["id"] != agent["id"] else ""), bool(c and c["id"] == agent["id"]))
+
+
+async def shared_context(project_id, agent=None):
+    q = {"enabled": {"$ne": False}, "$or": [{"project_id": None}, {"project_id": project_id}]}
+    res = await db.resources.find(q, {"_id": 0}).sort("updated_at", -1).to_list(200)
+    mem = [r for r in res if r["kind"] == "memory"][:25]
+    skills = [r for r in res if r["kind"] == "skill"][:8]
+    tools = [r for r in res if r["kind"] in ("plugin", "mcp")]
+    parts = []
+    if mem:
+        parts.append("SHARED MEMORY (team-wide, authoritative):\n" + "\n".join(f"- {m['content'][:300]}" for m in mem))
+    if skills:
+        parts.append("SHARED SKILLS (follow these):\n" + "\n".join(f"## {s['name']}\n{s['content'][:700]}" for s in skills))
+    if tools:
+        parts.append("SHARED PLUGINS & MCP SERVERS:\n" + "\n".join(f"- [{t['kind']}] {t['name']}: {t.get('content', '')[:160]}" for t in tools))
+    files = await db.files.find({"project_id": project_id, "is_deleted": False}, {"_id": 0, "versions": 0}).sort("updated_at", -1).to_list(200)
+    if agent and files:
+        p = await db.projects.find_one({"id": project_id}, {"_id": 0, "folders": 1}) or {}
+        mine = [f["path"] for f in p.get("folders", []) if agent["id"] in f.get("agent_ids", [])]
+        locked = [f["path"] for f in p.get("folders", []) if f.get("agent_ids") and agent["id"] not in f["agent_ids"]]
+        visible = [f for f in files if not any(f["folder"].startswith(x) for x in locked)]
+        if mine:
+            visible.sort(key=lambda f: not any(f["folder"].startswith(x) for x in mine))
+        budget, lines = 3500, []
+        for f in visible[:40]:
+            path = f"{f['folder'].rstrip('/')}/{f['name']}"
+            snippet = ""
+            if f.get("text_preview") and budget > 0:
+                snippet = "\n```\n" + f["text_preview"][:min(900, budget)] + "\n```"
+                budget -= 900
+            lines.append(f"- {path} (v{f['version']}, by {f.get('updated_by')}){snippet}")
+        if mine:
+            parts.append("YOUR ASSIGNED FOLDERS: " + ", ".join(mine))
+        parts.append("SHARED PROJECT FILES:\n" + "\n".join(lines))
+    return "\n\n".join(parts)
+
+
+async def build_prompt(task, project, mode, agent=None):
     stage = stages_for(project)[project["stage_index"]]
+    shared = await shared_context(project["id"], agent)
+    team = ", ".join(f"@{a['name']} ({ROLES[a['role']]['label']})" for a in await db.agents.find({}, {"_id": 0, "name": 1, "role": 1}).to_list(50))
     docs = project.get("docs", [])[-6:]
     ctx = "\n\n".join(f"### {d['title']} (by {d['by']})\n{d['content'][:700]}" for d in docs) or "(none yet)"
     notes = "\n".join(f"- [{c['kind']}] {c.get('by', '')}: {c['text'][:800]}" for c in task.get("checkpoints", [])[-6:]) or "(none)"
     head = (f"PROJECT: {project['name']}\nBRIEF: {project['description']}\nREPO: {project.get('repo_url') or 'n/a'}\n"
-            f"CURRENT STAGE: {stage['name']}\n\nSHARED TEAM CONTEXT:\n{ctx}\n\n")
+            f"CURRENT STAGE: {stage['name']}\nTEAM: {team}\n\n{shared}\n\nRECENT DELIVERABLES:\n{ctx}\n\n")
     if mode == "review":
         return head + (f"Review this deliverable for task \"{task['title']}\":\n\n{task.get('output', '')[:5000]}\n\n"
                        "Start your reply with 'VERDICT: APPROVE' or 'VERDICT: CHANGES', then give at most 5 short bullets.")
@@ -234,18 +316,22 @@ async def execute(task_id, agent_id, mode):
     agent = await db.agents.find_one({"id": agent_id}, {"_id": 0})
     project = await db.projects.find_one({"id": task["project_id"]}, {"_id": 0})
     try:
-        prompt = await build_prompt(task, project, mode)
-        system = work_system(agent, await company())
+        prompt = await build_prompt(task, project, mode, agent)
+        system = await system_for(agent)
         if agent.get("runtime") == "connector":
             await db.connector_jobs.insert_one({"id": uid(), "connector_id": agent["connector_id"], "task_id": task_id,
                                                 "agent_id": agent_id, "mode": mode, "vendor": agent["vendor"],
                                                 "model": agent.get("model"), "prompt": system + "\n\n" + prompt,
-                                                "status": "queued", "created_at": iso()})
+                                                "project_id": project["id"], "status": "queued", "created_at": iso()})
             await activity("connector", f"Job for \"{task['title']}\" sent to {agent['name']}'s machine", agent_id, project["id"])
             return
-        out = await llm_complete(agent.get("model"), system, prompt)
+        out = await agent_complete(agent, system, prompt)
         await record_usage(agent, est_tokens(system, prompt, out), agent.get("model"), mode, project["id"])
         await finalize(task_id, agent_id, mode, out)
+    except QuotaError as e:
+        await db.tasks.update_one({"id": task_id}, {"$set": {"status": "review" if mode == "review" else "backlog", "assignee_id": None},
+                                                     "$push": {"checkpoints": {"at": iso(), "kind": "handoff", "by": agent["name"], "text": str(e)[:300]}}})
+        await cooldown(agent_id, "provider rate limit")
     except Exception as e:
         log.exception("task failed")
         await db.tasks.update_one({"id": task_id}, {"$set": {"status": "review" if mode == "review" else "backlog", "assignee_id": None},
@@ -269,6 +355,8 @@ async def finalize(task_id, agent_id, mode, out):
     if mode == "work":
         if out.strip().upper().startswith("ESCALATE:"):
             q = out.strip()[9:].strip()
+            if await ceo_triage(task, agent, q, ch):
+                return
             await db.tasks.update_one({"id": task_id}, {"$set": {"status": "blocked"},
                                                          "$push": {"checkpoints": {"at": iso(), "kind": "escalation", "by": agent["name"], "text": q}}})
             await db.approvals.insert_one({"id": uid(), "type": "escalation", "project_id": pid, "task_id": task_id,
@@ -286,6 +374,13 @@ async def finalize(task_id, agent_id, mode, out):
         await db.projects.update_one({"id": pid}, {"$push": {"docs": {"id": uid(), "task_id": task_id, "stage": task["stage_key"],
                                                                        "title": task["title"], "by": agent["name"], "content": out[:6000], "at": iso()}}})
         await db.agents.update_one({"id": agent_id}, {"$inc": {"stats.tasks_done": 1}})
+        await collaborate(task, agent, out, ch)
+        try:
+            safe = re.sub(r"[^a-z0-9]+", "-", task["title"].lower()).strip("-")[:60] or "deliverable"
+            await storage.save_file(db, pid, f"/deliverables/{task['stage_key']}", f"{safe}.md", out.encode(), "text/markdown",
+                                    agent["name"], f"{agent['name']}: {task['title']}", uid, iso)
+        except Exception:
+            log.exception("deliverable save failed")
         tail = " Sending to peer review." if needs_review else ""
         await post_message(ch, "agent", agent_id, f"Finished **{task['title']}**.{tail}\n\n{out[:500]}{'…' if len(out) > 500 else ''}", {"task_id": task_id})
         await activity("complete", f"{agent['name']} completed \"{task['title']}\"", agent_id, pid)
@@ -312,6 +407,71 @@ async def finalize(task_id, agent_id, mode, out):
         await check_stage(pid)
 
 
+async def add_memory(project_id, content, by):
+    content = content.strip()[:500]
+    if not content or await db.resources.find_one({"kind": "memory", "project_id": project_id, "content": content}):
+        return
+    await db.resources.insert_one({"id": uid(), "kind": "memory", "project_id": project_id, "name": content[:60], "content": content,
+                                   "config": {}, "enabled": True, "created_by": by, "version": 1, "created_at": iso(), "updated_at": iso()})
+
+
+async def collaborate(task, agent, out, ch):
+    pid = task["project_id"]
+    for fact in re.findall(r"^\s*MEMORY:\s*(.+)$", out, re.M)[:5]:
+        await add_memory(pid, fact, agent["name"])
+        await activity("memory", f"{agent['name']} added to shared memory: {fact[:80]}", agent["id"], pid)
+    for name, q in re.findall(r"^\s*ASK\s+@([\w-]+):\s*(.+)$", out, re.M)[:2]:
+        asyncio.create_task(consult(task, agent, name, q, ch))
+
+
+async def consult(task, asker, name, question, ch):
+    peer = await db.agents.find_one({"name": {"$regex": f"^{re.escape(name)}$", "$options": "i"}, "status": {"$ne": "cooldown"}}, {"_id": 0})
+    if not peer or peer["id"] == asker["id"]:
+        return
+    try:
+        p = await db.projects.find_one({"id": task["project_id"]}, {"_id": 0})
+        prompt = (f"Project: {p['name']} — {p['description'][:400]}\n\n{await shared_context(p['id'], peer)}\n\n"
+                  f"Your teammate {asker['name']} is working on \"{task['title']}\" and asks you: {question}\nAnswer briefly (under 150 words).")
+        system = await system_for(peer)
+        ans = await agent_complete(peer, system, prompt)
+        await record_usage(peer, est_tokens(system, prompt, ans), peer.get("model"), "consult", p["id"])
+        await db.tasks.update_one({"id": task["id"]}, {"$push": {"checkpoints": {"at": iso(), "kind": "consult", "by": peer["name"],
+                                                                               "text": f"Q from {asker['name']}: {question}\nA: {ans}"}}})
+        await post_message(ch, "agent", peer["id"], f"@{asker['name']} re \"{task['title']}\": {ans}")
+        await activity("collab", f"{peer['name']} answered {asker['name']}'s question", peer["id"], p["id"])
+        for fact in re.findall(r"^\s*MEMORY:\s*(.+)$", ans, re.M)[:3]:
+            await add_memory(p["id"], fact, peer["name"])
+    except Exception:
+        log.exception("consult failed")
+
+
+async def ceo_triage(task, agent, question, ch):
+    c = await ceo()
+    if not c or c["id"] == agent["id"] or c["status"] == "cooldown":
+        return False
+    try:
+        prompt = (f"{agent['name']} escalated a question on task \"{task['title']}\": {question}\n\n"
+                  f"{await shared_context(task['project_id'], c)}\n\nAs CEO, decide it yourself if it is within your authority "
+                  "(technical choices, priorities, sequencing, assumptions). Reply 'DECISION: <decision and reasoning>'. "
+                  "Only if it needs the human owner (money, credentials, legal, irreversible, major scope) reply 'OWNER: <refined question>'.")
+        system = await system_for(c)
+        out = await agent_complete(c, system, prompt)
+        await record_usage(c, est_tokens(system, prompt, out), c.get("model"), "ceo", task["project_id"])
+    except Exception:
+        log.exception("ceo triage failed")
+        return False
+    if "DECISION:" not in out.upper()[:40]:
+        return False
+    decision = out.split(":", 1)[1].strip()
+    await db.tasks.update_one({"id": task["id"]}, {"$set": {"status": "backlog", "assignee_id": None},
+                                                   "$push": {"checkpoints": {"at": iso(), "kind": "owner", "by": f"{c['name']} (CEO)",
+                                                                             "text": f"CEO decision: {decision[:800]}. Proceed without escalating again."}}})
+    await add_memory(task["project_id"], f"CEO decision on '{task['title']}': {decision[:300]}", c["name"])
+    await post_message(ch, "agent", c["id"], f"@{agent['name']} I decided your question on **{task['title']}**: {decision[:500]}")
+    await activity("ceo", f"CEO {c['name']} resolved an escalation from {agent['name']}", c["id"], task["project_id"])
+    return True
+
+
 async def check_stage(pid):
     p = await db.projects.find_one({"id": pid}, {"_id": 0})
     stages = stages_for(p)
@@ -336,17 +496,19 @@ async def start_stage(pid, idx):
     p = await db.projects.find_one({"id": pid}, {"_id": 0})
     stage = stages_for(p)[idx]
     await db.projects.update_one({"id": pid}, {"$set": {"stage_index": idx, "planning": True}})
-    planner, _ = await choose_agent("pm", need_idle=False)
+    c = await ceo()
+    planner = c if c and c["status"] != "cooldown" else (await choose_agent("pm", need_idle=False))[0]
     tasks = []
     if planner:
-        system = work_system(planner, await company())
+        system = await system_for(planner)
         docs = "\n".join(f"- {d['title']}: {d['content'][:300]}" for d in p.get("docs", [])[-5:]) or "(none)"
         prompt = (f"Project: {p['name']}\nBrief: {p['description']}\nPrior deliverables:\n{docs}\n\n"
                   f"We are starting stage '{stage['name']}' ({stage['explain']}).\n"
                   "Break this stage into 2-4 concrete tasks. Valid roles: pm, architect, developer, tester, reviewer, devops. "
                   'Reply ONLY with a JSON array like [{"title": "...", "description": "...", "role": "developer", "priority": 2}].')
         try:
-            out = await llm_complete(planner.get("model"), system, prompt)
+            prompt = prompt.replace("Prior deliverables:", f"{await shared_context(pid)}\n\nPrior deliverables:")
+            out = await agent_complete(planner, system, prompt)
             await record_usage(planner, est_tokens(system, prompt, out), planner.get("model"), "planning", pid)
             m = re.search(r"\[.*\]", out, re.S)
             tasks = [t for t in json.loads(m.group(0)) if t.get("title")][:4] if m else []

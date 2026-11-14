@@ -20,6 +20,16 @@ VENDORS = {
     "antigravity": {"label": "Google Antigravity", "cli": "gemini", "color": "#F59E0B", "models": ALL_MODELS,
                     "plans": {"Free": [60000, 24], "Pro": [500000, 24]},
                     "strengths": ["devops", "testing", "docs"]},
+    "hermes": {"label": "Hermes Agent", "cli": "hermes", "color": "#E879F9", "models": ALL_MODELS,
+               "plans": {"Free": [50000, 24], "Self-hosted": [2000000, 24]}, "strengths": ["research", "automation", "memory"]},
+    "openclaw": {"label": "OpenClaw", "cli": "openclaw", "color": "#F43F5E", "models": ALL_MODELS,
+                 "plans": {"Free": [50000, 24], "Self-hosted": [2000000, 24]}, "strengths": ["automation", "devops", "integrations"]},
+    "opencode": {"label": "OpenCode", "cli": "opencode", "color": "#22D3EE", "models": ALL_MODELS,
+                 "plans": {"Free": [50000, 24], "BYO key": [1000000, 24]}, "strengths": ["implementation", "refactoring"]},
+    "aider": {"label": "Aider", "cli": "aider", "color": "#84CC16", "models": ALL_MODELS,
+              "plans": {"BYO key": [1000000, 24]}, "strengths": ["implementation", "git"]},
+    "api": {"label": "API Agent (custom provider)", "cli": None, "color": "#A78BFA", "models": ALL_MODELS,
+            "plans": {"Free tier": [100000, 24], "Pay as you go": [2000000, 24]}, "strengths": []},
     "custom": {"label": "Custom Agent", "cli": None, "color": "#8B5CF6", "models": ALL_MODELS,
                "plans": {"Custom": [100000, 24]}, "strengths": []},
 }
@@ -64,8 +74,27 @@ CLI_DEFAULT_MODELS = {
     "codex": ["default", "gpt-5.5", "gpt-5.4"],
     "cursor": ["default", "auto"],
     "antigravity": ["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+    "hermes": ["default"],
+    "openclaw": ["default"],
+    "opencode": ["default", "anthropic/claude-sonnet-4-5", "openai/gpt-5"],
+    "aider": ["default", "sonnet", "gpt-5"],
+    "api": ["default"],
     "custom": ["default"],
 }
+
+PROVIDER_PRESETS = {
+    "openrouter": {"label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "note": "Hundreds of models, many free (:free suffix)"},
+    "groq": {"label": "Groq", "base_url": "https://api.groq.com/openai/v1", "note": "Very fast, generous free tier"},
+    "gemini": {"label": "Google AI Studio", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "note": "Free tier Gemini models"},
+    "mistral": {"label": "Mistral", "base_url": "https://api.mistral.ai/v1", "note": "Free experimental tier"},
+    "deepseek": {"label": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "note": "Low-cost coding models"},
+    "together": {"label": "Together AI", "base_url": "https://api.together.xyz/v1", "note": "Open models"},
+    "openai": {"label": "OpenAI (own key)", "base_url": "https://api.openai.com/v1", "note": "Your own OpenAI account"},
+    "ollama": {"label": "Ollama (local)", "base_url": "http://localhost:11434/v1", "note": "Must be reachable from the server"},
+    "custom": {"label": "Custom OpenAI-compatible", "base_url": "", "note": "Any /chat/completions endpoint"},
+}
+
+RESOURCE_KINDS = ["memory", "skill", "plugin", "mcp"]
 
 
 def stages_for(project):

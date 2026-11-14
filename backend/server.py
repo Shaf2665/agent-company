@@ -12,7 +12,7 @@ from typing import List, Optional
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, APIRouter, HTTPException, Query
-from fastapi.responses import StreamingResponse, PlainTextResponse
+from fastapi.responses import StreamingResponse, PlainTextResponse, Response
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel
 from pymongo import ASCENDING, DESCENDING, IndexModel
@@ -43,6 +43,10 @@ INDEXES = {
     "usage_events": [IndexModel([("agent_id", ASCENDING), ("day", ASCENDING)], name="agent_day")],
     "connectors": [IndexModel([("token", ASCENDING)], name="token", unique=True)],
     "connector_jobs": [IndexModel([("connector_id", ASCENDING), ("status", ASCENDING)], name="conn_status")],
+    "resources": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("project_id", ASCENDING), ("kind", ASCENDING)], name="proj_kind")],
+    "files": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("project_id", ASCENDING), ("folder", ASCENDING)], name="proj_folder")],
+    "commits": [IndexModel([("project_id", ASCENDING), ("created_at", DESCENDING)], name="proj_time")],
+    "providers": [IndexModel([("id", ASCENDING)], name="id", unique=True)],
 }
 
 
@@ -69,6 +73,7 @@ class AgentIn(BaseModel):
     model: Optional[str] = None
     runtime: str = "builtin"
     connector_id: Optional[str] = None
+    provider_id: Optional[str] = None
     quota_limit: Optional[int] = None
     window_hours: Optional[int] = None
 
@@ -80,6 +85,7 @@ class AgentPatch(BaseModel):
     model: Optional[str] = None
     runtime: Optional[str] = None
     connector_id: Optional[str] = None
+    provider_id: Optional[str] = None
     quota_limit: Optional[int] = None
     window_hours: Optional[int] = None
     enabled: Optional[bool] = None
@@ -164,7 +170,7 @@ async def root():
 
 @api.get("/meta")
 async def meta():
-    return {"models": MODELS, "vendors": VENDORS, "roles": ROLES, "sdlc": SDLC, "adlc": ADLC}
+    return {"models": MODELS, "vendors": VENDORS, "roles": ROLES, "sdlc": SDLC, "adlc": ADLC, "cli_models": CLI_DEFAULT_MODELS}
 
 
 @api.get("/workspace")
@@ -182,7 +188,7 @@ async def reset_workspace(body: ResetIn):
     if body.confirm != "RESET":
         raise HTTPException(400, "Type RESET to confirm")
     for c in ["workspace", "agents", "projects", "tasks", "channels", "messages", "approvals", "activity",
-              "usage_events", "connectors", "connector_jobs"]:
+              "usage_events", "connectors", "connector_jobs", "resources", "files", "commits", "providers"]:
         await db[c].delete_many({})
     engine.running.clear()
     return {"ok": True}
@@ -194,7 +200,7 @@ async def make_agent(a: AgentIn):
         raise HTTPException(400, "Unknown vendor or role")
     plan = v["plans"].get(a.plan) or list(v["plans"].values())[0]
     doc = {"id": uid(), "name": a.name, "vendor": a.vendor, "role": a.role, "plan": a.plan,
-           "model": a.model or v["models"][0], "runtime": a.runtime, "connector_id": a.connector_id,
+           "model": a.model or v["models"][0], "runtime": a.runtime, "connector_id": a.connector_id, "provider_id": a.provider_id,
            "quota_limit": a.quota_limit or plan[0], "window_hours": a.window_hours or plan[1], "quota_used": 0,
            "reset_at": iso(now() + timedelta(hours=a.window_hours or plan[1])), "status": "idle", "enabled": True,
            "current_task_id": None, "stats": {"tasks_done": 0, "reviews": 0, "approved": 0, "rework": 0, "tokens": 0, "score": 80},
@@ -292,6 +298,10 @@ async def create_agent(a: AgentIn):
 @api.patch("/agents/{aid}")
 async def patch_agent(aid: str, body: AgentPatch):
     upd = {k: v for k, v in body.model_dump().items() if v is not None}
+    if body.runtime:
+        upd["provider_id"] = body.provider_id if body.runtime == "provider" else None
+        if body.runtime != "connector":
+            upd["connector_id"] = None
     agent = await db.agents.find_one({"id": aid}, P)
     if not agent:
         raise HTTPException(404, "Agent not found")
@@ -323,6 +333,9 @@ async def agent_models(aid: str):
     a = await db.agents.find_one({"id": aid}, P)
     if not a:
         raise HTTPException(404, "Agent not found")
+    if a.get("provider_id"):
+        pv = await db.providers.find_one({"id": a["provider_id"]}, P) or {}
+        return {"source": pv.get("name", "provider"), "models": [{"id": m, "label": m} for m in pv.get("models", [])] or [{"id": "default", "label": "default"}]}
     if a.get("runtime") == "connector":
         c = await db.connectors.find_one({"id": a.get("connector_id")}, P) or {}
         found = next((x for x in c.get("clis", []) if x.get("vendor") == a["vendor"]), None)
@@ -501,6 +514,9 @@ async def pick_responder(ch, text):
         if "@" + a["name"].lower().replace(" ", "") in low.replace(" ", "") or f"@{a['name'].lower()}" in low:
             return a
     active = [a for a in agents if a["status"] != "cooldown"]
+    ceo = await engine.ceo()
+    if ceo and ceo["status"] != "cooldown" and ch["kind"] == "channel":
+        return ceo
     return next((a for a in active if a["role"] == "pm"), active[0] if active else None)
 
 
@@ -538,19 +554,28 @@ async def send_message(cid: str, body: SendIn):
             open_t = await db.tasks.find({"project_id": project["id"], "status": {"$ne": "done"}}, {"_id": 0, "title": 1, "status": 1}).to_list(15)
             ctx = (f"Active project: {project['name']} — {project['description'][:400]}. Stage: {st}. Open tasks: "
                    + "; ".join(f"{t['title']} [{t['status']}]" for t in open_t))
-        system = engine.work_system(agent, await engine.company()) + (
+        ws = await db.workspace.find_one({"id": "main"}, P) or {}
+        is_ceo = ws.get("ceo_id") == agent["id"]
+        shared = await engine.shared_context(project["id"], agent) if project else ""
+        system = (await engine.system_for(agent)) + f"\n\n{shared}\n" + (
+            "\nAs CEO you may delegate directly with lines 'ASSIGN: <title> | <role> | <AgentName>'." if is_ceo else "") + (
             f"\nYou are chatting with the owner in #{ch['name']}. Team: {team}. {ctx}\n"
             "Reply conversationally and briefly (under 150 words). If the owner asks for new work, add lines exactly like "
             "'TASK: <title> | <role>' (roles: pm, architect, developer, tester, reviewer, devops) and they will be created automatically.")
         prompt = f"Conversation so far:\n{transcript}\n\nReply as {agent['name']}."
         buf = []
         try:
-            async for ev in engine.chat_client(agent.get("model"), system, uid()).stream_message(UserMessage(text=prompt)):
-                if isinstance(ev, TextDelta):
-                    buf.append(ev.content)
-                    yield sse({"type": "delta", "text": ev.content})
-                elif isinstance(ev, StreamDone):
-                    break
+            if agent.get("provider_id"):
+                full = await engine.provider_complete(agent["provider_id"], agent.get("model"), system, prompt)
+                buf.append(full)
+                yield sse({"type": "delta", "text": full})
+            else:
+                async for ev in engine.chat_client(agent.get("model"), system, uid()).stream_message(UserMessage(text=prompt)):
+                    if isinstance(ev, TextDelta):
+                        buf.append(ev.content)
+                        yield sse({"type": "delta", "text": ev.content})
+                    elif isinstance(ev, StreamDone):
+                        break
         except Exception as e:
             buf.append(f"(I couldn't respond: {str(e)[:120]})")
         text = "".join(buf).strip()
@@ -560,6 +585,15 @@ async def send_message(cid: str, body: SendIn):
                 t = await engine.create_task(project["id"], stages_for(project)[project["stage_index"]]["key"], title,
                                              f"Requested by owner in chat: {body.text[:300]}", role if role in ROLES else "developer", 3, agent["id"])
                 created.append(t["title"])
+            for title, role, who in re.findall(r"ASSIGN:\s*(.+?)\s*\|\s*(\w+)\s*\|\s*@?([\w-]+)", text):
+                target = await db.agents.find_one({"name": {"$regex": f"^{re.escape(who)}$", "$options": "i"}}, P)
+                t = await engine.create_task(project["id"], stages_for(project)[project["stage_index"]]["key"], title,
+                                             f"Delegated by {agent['name']}: {body.text[:300]}", role if role in ROLES else "developer", 3, agent["id"])
+                if target:
+                    await db.tasks.update_one({"id": t["id"]}, {"$set": {"status": "assigned", "assignee_id": target["id"], "assign_reason": f"delegated by {agent['name']}"}})
+                created.append(f"{title} → {who}")
+            for fact in re.findall(r"^\s*MEMORY:\s*(.+)$", text, re.M)[:3]:
+                await engine.add_memory(project["id"], fact, agent["name"])
             if created:
                 await activity("task", f"{agent['name']} created {len(created)} task(s) from chat", agent["id"], project["id"])
         msg = await post_message(cid, "agent", agent["id"], text, {"created_tasks": created})
@@ -688,7 +722,23 @@ async def poll(body: PollIn):
     job = await db.connector_jobs.find_one_and_update({"connector_id": c["id"], "status": "queued"},
                                                       {"$set": {"status": "running", "picked_at": iso()}},
                                                       projection=P, sort=[("created_at", 1)])
+    if job and job.get("project_id"):
+        from ext import bundle_files
+        res = await db.resources.find({"$or": [{"project_id": None}, {"project_id": job["project_id"]}]}, P).to_list(500)
+        job["bundle"] = bundle_files(res)
+        p = await db.projects.find_one({"id": job["project_id"]}, {"_id": 0, "folders": 1}) or {}
+        locked = [f["path"] for f in p.get("folders", []) if f.get("agent_ids") and job["agent_id"] not in f["agent_ids"]]
+        files = await db.files.find({"project_id": job["project_id"], "is_deleted": False}, {"_id": 0, "id": 1, "folder": 1, "name": 1, "version": 1}).to_list(500)
+        job["files"] = [f for f in files if not any(f["folder"].startswith(x) for x in locked)]
     return {"job": job}
+
+
+@api.get("/connector/files/{fid}")
+async def connector_file(fid: str, token: str):
+    await conn_by_token(token)
+    from ext import file_bytes
+    f, data = await file_bytes(fid)
+    return Response(content=data, media_type=f["content_type"])
 
 
 @api.post("/connector/result")
@@ -714,6 +764,8 @@ async def connector_result(body: ResultIn):
 
 
 app.include_router(api)
+from ext import router as ext_router  # noqa: E402
+app.include_router(ext_router)
 app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
                    allow_methods=["*"], allow_headers=["*"])
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -722,6 +774,11 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(level
 @app.on_event("startup")
 async def startup():
     app.state.index_task = asyncio.create_task(ensure_indexes())
+    try:
+        import storage
+        await asyncio.to_thread(storage.init_storage)
+    except Exception as e:
+        logging.getLogger(__name__).error("storage init failed: %s", e)
     app.state.loop_task = asyncio.create_task(engine.loop())
 
 
