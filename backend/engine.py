@@ -7,9 +7,10 @@ import logging
 from datetime import datetime, timezone, timedelta
 import httpx
 from emergentintegrations.llm.chat import LlmChat, UserMessage, TextDelta, StreamDone, ImageContent
-from catalog import MODELS, ROLES, REVIEWED_ROLES, stages_for
+from catalog import MODELS, ROLES, REVIEWED_ROLES, VENDORS, stages_for
 import storage
 import github
+import cli
 
 log = logging.getLogger("agentos.engine")
 MAX_PARALLEL = 3
@@ -71,6 +72,15 @@ class QuotaError(Exception):
 
 
 async def agent_complete(agent, system, prompt, images=None):
+    if agent.get("runtime") == "cli":  # the vendor's own CLI on this machine, on the owner's subscription (text only, no images)
+        res = await asyncio.to_thread(cli.run, agent["vendor"], agent.get("model"), system + "\n\n" + prompt)
+        if not res["ok"]:
+            if res["limit_hit"]:
+                await cli_usage_apply(agent["vendor"], res)
+                raise QuotaError(res["error"])
+            raise RuntimeError(res["error"])
+        agent["_cli"] = res  # real usage, picked up by record_usage
+        return res["text"]
     if agent.get("provider_id"):
         return await provider_complete(agent["provider_id"], agent.get("model"), system, prompt, images)
     return await llm_complete(agent.get("model"), system, prompt, images)
@@ -118,13 +128,69 @@ async def company():
 
 # ---------- quotas & cooldown ----------
 async def record_usage(agent, tokens, model, kind, project_id=None):
+    res = agent.pop("_cli", None)
+    tokens = (res or {}).get("tokens") or tokens
     await db.usage_events.insert_one({"id": uid(), "agent_id": agent["id"], "tokens": tokens, "model": model,
                                       "kind": kind, "project_id": project_id, "created_at": iso(),
-                                      "day": now().strftime("%Y-%m-%d")})
+                                      "day": now().strftime("%Y-%m-%d"), **({"requests": res["requests"]} if res and res.get("requests") is not None else {})})
+    if agent.get("runtime") == "cli":  # subscription CLI: the quota is the vendor's, shared by every agent on it
+        await db.agents.update_one({"id": agent["id"]}, {"$inc": {"stats.tokens": tokens}})
+        if res:
+            await cli_usage_apply(agent["vendor"], {**res, "tokens": tokens})
+        return
     upd = await db.agents.find_one_and_update({"id": agent["id"]}, {"$inc": {"quota_used": tokens, "stats.tokens": tokens}},
                                               return_document=True, projection={"_id": 0})
     if upd and upd["quota_used"] >= upd["quota_limit"]:
         await cooldown(upd["id"], "usage limit reached")
+
+
+_usage_lock = asyncio.Lock()  # the app is one process; this keeps concurrent tasks from losing each other's counts
+
+
+async def cli_usage_apply(vendor, res, plan=None):
+    """One usage record per subscription (vendor), mirrored onto every cli agent of that vendor so quota logic stays per agent."""
+    async with _usage_lock:
+        return await _cli_usage_apply(vendor, res, plan)
+
+
+async def _cli_usage_apply(vendor, res, plan):
+    v = VENDORS[vendor]
+    doc = await db.cli_usage.find_one({"vendor": vendor}, {"_id": 0})
+    live = vendor in cli.LIVE
+    if not doc or (plan and not live and plan in v["plans"] and plan != doc.get("plan")):
+        if live:
+            hours = list(v["plans"].values())[0][1]
+            doc = {"vendor": vendor, "windows": [], "used": 0, "limit": 100, "unit": "%", "plan": "Subscription", "source": "live",
+                   "window_hours": hours, "reset_at": iso(now() + timedelta(hours=hours))}
+        else:
+            name = plan if plan in v["plans"] else list(v["plans"])[0]
+            limit, hours = v["plans"][name]
+            unit = v.get("quota_unit", "tokens")
+            doc = {"vendor": vendor, "windows": [], "used": (doc or {}).get("used", 0), "limit": limit, "unit": unit, "plan": name,
+                   "source": "counted" if unit == "requests" else "estimate", "window_hours": hours,
+                   "reset_at": (doc or {}).get("reset_at") or iso(now() + timedelta(hours=hours))}
+    if res.get("windows"):
+        top = max(res["windows"], key=lambda w: w["used_pct"])
+        doc.update(windows=res["windows"], used=top["used_pct"], plan=res.get("plan") or doc["plan"],
+                   reset_at=top.get("resets_at") or iso(now() + timedelta(hours=doc["window_hours"])))
+    elif parse(doc["reset_at"]) <= now():  # the window has rolled over since we last heard from the CLI
+        doc.update(used=0, windows=[], reset_at=iso(now() + timedelta(hours=doc["window_hours"])))
+    if not live:
+        doc["used"] += (res.get("requests") if doc["unit"] == "requests" else res.get("tokens")) or 0
+    doc["updated_at"] = iso()
+    await db.cli_usage.update_one({"vendor": vendor}, {"$set": doc}, upsert=True)
+    q = {"runtime": "cli", "vendor": vendor}
+    await db.agents.update_many(q, {"$set": {"quota_used": doc["used"], "quota_limit": doc["limit"], "quota_unit": doc["unit"],
+                                             "reset_at": doc["reset_at"], "window_hours": doc["window_hours"],
+                                             "windows": doc["windows"], "plan": doc["plan"],
+                                             "quota_soft": doc["source"] == "estimate"}})
+    # an estimated limit is a guess, so it never pauses anyone: only the CLI saying "limit reached" does
+    # a call with no new information (hiring, editing, changing plan) only mirrors; it never pauses anyone
+    fresh = any(res.get(k) for k in ("windows", "requests", "tokens", "limit_hit"))
+    if fresh and ((doc["used"] >= doc["limit"] and doc["source"] != "estimate") or res.get("limit_hit")):
+        for a in await db.agents.find({**q, "status": {"$ne": "cooldown"}}, {"_id": 0, "id": 1}).to_list(200):
+            await cooldown(a["id"], "subscription limit reached")
+    return doc
 
 
 async def cooldown(agent_id, reason):
@@ -180,8 +246,8 @@ async def choose_agent(role, exclude=(), need_idle=True):
             continue
         if a.get("runtime") == "connector" and not await connector_online(a.get("connector_id")):
             continue
-        remaining = 1 - a["quota_used"] / max(1, a["quota_limit"])
-        if remaining < 0.03:
+        remaining = max(0, 1 - a["quota_used"] / max(1, a["quota_limit"]))
+        if remaining < 0.03 and not a.get("quota_soft"):
             continue
         load = await db.tasks.count_documents({"assignee_id": a["id"], "status": "assigned"})
         score, why = 0, []
@@ -338,7 +404,7 @@ async def execute(task_id, agent_id, mode):
             import shots
             images, notes = await shots.capture_for(db, task, project, urls, storage, uid, iso, agent["name"])
             if notes:
-                prompt += (f"\n\nSCREENSHOTS of the live pages (real headless-browser renders{', attached as images in this order' if images and agent.get('runtime') != 'connector' else ', saved in the project drive under .agentos/files/screenshots'}):\n{notes}\n"
+                prompt += (f"\n\nSCREENSHOTS of the live pages (real headless-browser renders{', attached as images in this order' if images and agent.get('runtime') not in ('connector', 'cli') else ', saved in the project drive under .agentos/files/screenshots'}):\n{notes}\n"
                            "Use them to judge layout, spacing, alignment, typography, color contrast, visual polish and mobile responsiveness. Point out concrete visual issues.")
                 await db.tasks.update_one({"id": task_id}, {"$push": {"checkpoints": {"at": iso(), "kind": "vision", "by": agent["name"], "text": notes}}})
         if agent.get("runtime") == "connector":
@@ -388,7 +454,9 @@ async def finalize(task_id, agent_id, mode, out):
             await post_message(ch, "agent", agent_id, f"I need a decision from the owner on \"{task['title']}\": {q}")
             await activity("escalation", f"{agent['name']} escalated \"{task['title']}\"", agent_id, pid)
             return
-        needs_review = task["role"] in REVIEWED_ROLES
+        # a one-agent company has nobody to peer-review: finish the task instead of waiting forever
+        solo = not await db.agents.count_documents({"id": {"$ne": agent_id}, "enabled": {"$ne": False}})
+        needs_review = task["role"] in REVIEWED_ROLES and not solo
         status = "review" if needs_review else "done"
         await db.tasks.update_one({"id": task_id}, {"$set": {"status": status, "output": out, "author_id": agent_id,
                                                              "assignee_id": None if needs_review else agent_id,
@@ -397,6 +465,11 @@ async def finalize(task_id, agent_id, mode, out):
         await db.projects.update_one({"id": pid}, {"$push": {"docs": {"id": uid(), "task_id": task_id, "stage": task["stage_key"],
                                                                        "title": task["title"], "by": agent["name"], "content": out[:6000], "at": iso()}}})
         await db.agents.update_one({"id": agent_id}, {"$inc": {"stats.tasks_done": 1}})
+        if solo and task["role"] in REVIEWED_ROLES:
+            await db.tasks.update_one({"id": task_id}, {"$push": {"checkpoints": {
+                "at": iso(), "kind": "review", "by": "Orchestrator",
+                "text": f"Completed without peer review: {agent['name']} is the only agent. Hire a second agent to turn peer review back on."}}})
+            asyncio.create_task(open_pr(task_id, auto=True))
         await collaborate(task, agent, out, ch)
         try:
             safe = re.sub(r"[^a-z0-9]+", "-", task["title"].lower()).strip("-")[:60] or "deliverable"

@@ -20,6 +20,10 @@ VENDORS = {
     "antigravity": {"label": "Google Antigravity", "cli": "gemini", "color": "#F59E0B", "models": ALL_MODELS,
                     "plans": {"Free": [60000, 24], "Pro": [500000, 24]},
                     "strengths": ["devops", "testing", "docs"]},
+    # Copilot bills premium requests per month, not tokens: plans are [requests, hours].
+    "copilot": {"label": "GitHub Copilot CLI", "cli": "copilot", "color": "#6E40C9", "models": ALL_MODELS,
+                "plans": {"Free": [50, 720], "Pro": [300, 720], "Pro+": [1500, 720]}, "quota_unit": "requests",
+                "strengths": ["implementation", "review"]},
     "hermes": {"label": "Hermes Agent", "cli": "hermes", "color": "#E879F9", "models": ALL_MODELS,
                "plans": {"Free": [50000, 24], "Self-hosted": [2000000, 24]}, "strengths": ["research", "automation", "memory"]},
     "openclaw": {"label": "OpenClaw", "cli": "openclaw", "color": "#F43F5E", "models": ALL_MODELS,
@@ -74,6 +78,7 @@ CLI_DEFAULT_MODELS = {
     "codex": ["default", "gpt-5.5", "gpt-5.4"],
     "cursor": ["default", "auto"],
     "antigravity": ["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+    "copilot": ["default", "auto"],
     "hermes": ["default"],
     "openclaw": ["default"],
     "opencode": ["default", "anthropic/claude-sonnet-4-5", "openai/gpt-5"],

@@ -1,0 +1,2 @@
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "OK"}]}, "session_id": "00000000-0000-0000-0000-000000000000"}
+{"type": "result", "subtype": "success", "duration_ms": 11433, "duration_api_ms": 11433, "is_error": false, "result": "OK", "session_id": "00000000-0000-0000-0000-000000000000", "request_id": "00000000-0000-0000-0000-000000000000", "usage": {"inputTokens": 12775, "outputTokens": 27, "cacheReadTokens": 3968, "cacheWriteTokens": 0, "reasoningTokens": 26}}

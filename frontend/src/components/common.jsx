@@ -33,20 +33,50 @@ export function AgentAvatar({ agent, size = 32 }) {
   );
 }
 
+function Meter({ pct }) {
+  const p = Math.max(0, Math.min(100, Math.round(pct)));
+  const col = p > 90 ? "bg-rose-500" : p > 70 ? "bg-amber-400" : "bg-sky-500";
+  return (
+    <div className="h-1.5 rounded-full bg-white/5 overflow-hidden">
+      <div className={`h-full ${col} transition-[width] duration-700`} style={{ width: `${p}%` }} />
+    </div>
+  );
+}
+
+// A subscription's limits: one bar per real window the CLI reported, or a single used / limit bar.
+export function LimitBars({ usage }) {
+  if (usage.windows?.length) {
+    return (
+      <div className="space-y-2.5">
+        {usage.windows.map((w) => (
+          <div key={w.key} data-testid={`limit-window-${w.key}`}>
+            <div className="flex justify-between text-[11px] font-mono text-slate-400 mb-1">
+              <span>{w.label} · {w.used_pct}% used</span>
+              <span>{w.resets_at ? `resets ${countdown(w.resets_at)}` : ""}</span>
+            </div>
+            <Meter pct={w.used_pct} />
+          </div>
+        ))}
+      </div>
+    );
+  }
+  const pct = usage.unit === "%" ? usage.used : (usage.used / Math.max(1, usage.limit)) * 100;
+  return (
+    <div>
+      <div className="flex justify-between text-[11px] font-mono text-slate-400 mb-1">
+        <span>{usage.unit === "%" ? `${usage.used}% used` : `${fmt(usage.used)} / ${fmt(usage.limit)} ${usage.unit || "tokens"}`}</span>
+        <span>resets {countdown(usage.reset_at)}</span>
+      </div>
+      <Meter pct={pct} />
+    </div>
+  );
+}
+
 export function QuotaBar({ agent, compact = false }) {
-  const pct = Math.min(100, Math.round((agent.quota_used / Math.max(1, agent.quota_limit)) * 100));
-  const col = pct > 90 ? "bg-rose-500" : pct > 70 ? "bg-amber-400" : "bg-sky-500";
+  const usage = { windows: agent.windows, used: agent.quota_used, limit: agent.quota_limit, unit: agent.quota_unit, reset_at: agent.reset_at };
   return (
     <div data-testid={`quota-${agent.id}`}>
-      {!compact && (
-        <div className="flex justify-between text-[11px] font-mono text-slate-500 mb-1">
-          <span>{fmt(agent.quota_used)} / {fmt(agent.quota_limit)} tokens</span>
-          <span>resets {countdown(agent.reset_at)}</span>
-        </div>
-      )}
-      <div className="h-1.5 rounded-full bg-white/5 overflow-hidden">
-        <div className={`h-full ${col} transition-[width] duration-700`} style={{ width: `${pct}%` }} />
-      </div>
+      {compact ? <Meter pct={(agent.quota_used / Math.max(1, agent.quota_limit)) * 100} /> : <LimitBars usage={usage} />}
     </div>
   );
 }

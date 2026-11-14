@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Plus, Zap, RotateCcw, Trash2, Pencil, Cpu, Laptop, Crown, KeyRound } from "lucide-react";
+import { Plus, Zap, RotateCcw, Trash2, Pencil, Cpu, Laptop, Crown, KeyRound, Terminal } from "lucide-react";
 import { toast } from "sonner";
 import { api, countdown, fmt } from "../lib/api";
 import { useStore } from "../lib/store";
@@ -21,33 +21,40 @@ export function Sel({ value, onChange, items, testid, className = "" }) {
 }
 
 export function AgentFields({ value: a, onChange, idx = "x", connectors }) {
-  const { meta, providers } = useStore();
+  const { meta, providers, clis } = useStore();
   const v = meta.vendors[a.vendor];
   const pv = a.runtime === "provider" && providers.find((p) => p.id === a.provider_id);
+  const cli = clis.find((c) => c.vendor === a.vendor && c.installed);
   const modelItems = pv ? (pv.models.length ? pv.models : ["default"]).map((m) => [m, m])
+    : a.runtime === "cli" ? (cli?.models || ["default"]).map((m) => [m, m])
     : a.runtime === "connector" ? (meta.cli_models[a.vendor] || ["default"]).map((m) => [m, `CLI: ${m}`])
     : v.models.map((m) => [m, meta.models[m].label]);
   const setVendor = (vendor) => {
     const nv = meta.vendors[vendor];
-    onChange({ ...a, vendor, plan: Object.keys(nv.plans)[0], model: a.runtime === "builtin" || !a.runtime ? nv.models[0] : a.model });
+    // a subscription CLI belongs to its vendor: changing vendor falls back to the built-in runtime
+    const runtime = a.runtime === "cli" ? "builtin" : a.runtime;
+    onChange({ ...a, vendor, runtime, plan: Object.keys(nv.plans)[0], model: runtime === "builtin" || !runtime ? nv.models[0] : a.model });
   };
   const setRuntime = (x) => {
     if (x === "builtin") return onChange({ ...a, runtime: "builtin", connector_id: null, provider_id: null, model: v.models[0] });
+    if (x === "cli") return onChange({ ...a, runtime: "cli", connector_id: null, provider_id: null, model: "default" });
     const [kind, id] = [x.slice(0, 1), x.slice(2)];
     if (kind === "c") return onChange({ ...a, runtime: "connector", connector_id: id, provider_id: null, model: "default" });
     const p = providers.find((y) => y.id === id);
     onChange({ ...a, runtime: "provider", provider_id: id, connector_id: null, model: p?.models?.[0] || "default" });
   };
-  const runtimeVal = a.runtime === "connector" ? `c:${a.connector_id}` : a.runtime === "provider" ? `p:${a.provider_id}` : "builtin";
+  const runtimeVal = a.runtime === "connector" ? `c:${a.connector_id}` : a.runtime === "provider" ? `p:${a.provider_id}` : a.runtime === "cli" ? "cli" : "builtin";
+  const unit = a.runtime === "cli" ? (v.quota_unit || "tokens") : "tokens";
   return (
     <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
       <Input data-testid={`agent-name-${idx}`} placeholder="Name" value={a.name} onChange={(e) => onChange({ ...a, name: e.target.value })} className="h-9 bg-white/[0.03] border-white/10" />
       <Sel testid={`agent-vendor-${idx}`} value={a.vendor} onChange={setVendor} items={Object.entries(meta.vendors).map(([k, x]) => [k, x.label])} />
       <Sel testid={`agent-role-${idx}`} value={a.role} onChange={(role) => onChange({ ...a, role })} items={Object.entries(meta.roles).map(([k, x]) => [k, x.label])} />
-      <Sel testid={`agent-plan-${idx}`} value={a.plan} onChange={(plan) => onChange({ ...a, plan })} items={Object.entries(v.plans).map(([k, [lim, h]]) => [k, `${k} · ${fmt(lim)}/${h}h`])} />
+      {/* Claude Code and Codex report their real limits, so there is no plan to pick */}
+      {!(a.runtime === "cli" && cli?.live) && <Sel testid={`agent-plan-${idx}`} value={a.plan} onChange={(plan) => onChange({ ...a, plan })} items={Object.entries(v.plans).map(([k, [lim, h]]) => [k, a.runtime !== "cli" && v.quota_unit ? k : `${k} · ${fmt(lim)} ${unit}/${h}h`])} />}
       {connectors && (
         <Sel testid={`agent-runtime-${idx}`} value={runtimeVal} onChange={setRuntime}
-          items={[["builtin", "Built-in AI (Emergent)"], ...providers.map((p) => [`p:${p.id}`, `Provider: ${p.name}`]), ...connectors.map((c) => [`c:${c.id}`, `Real CLI on ${c.name}`])]} />
+          items={[["builtin", "Built-in AI (Emergent)"], ...(cli || a.runtime === "cli" ? [["cli", "Subscription CLI on this machine"]] : []), ...providers.map((p) => [`p:${p.id}`, `Provider: ${p.name}`]), ...connectors.map((c) => [`c:${c.id}`, `Real CLI on ${c.name}`])]} />
       )}
       <Sel testid={`agent-model-${idx}`} value={modelItems.find(([m]) => m === a.model) ? a.model : modelItems[0][0]} onChange={(model) => onChange({ ...a, model })} items={modelItems} />
     </div>
@@ -57,7 +64,7 @@ export function AgentFields({ value: a, onChange, idx = "x", connectors }) {
 function ModelPicker({ agent }) {
   const { reloadAgents } = useStore();
   const [models, setModels] = useState(null);
-  useEffect(() => { api.get(`/agents/${agent.id}/models`).then((r) => setModels(r.data)); }, [agent.id, agent.runtime, agent.connector_id]);
+  useEffect(() => { api.get(`/agents/${agent.id}/models`).then((r) => setModels(r.data)); }, [agent.id, agent.runtime, agent.connector_id, agent.provider_id]);
   if (!models) return <div className="h-9" />;
   const items = models.models.map((m) => [m.id, m.label]);
   const val = items.find(([i]) => i === agent.model) ? agent.model : items[0]?.[0];
@@ -82,13 +89,13 @@ function AgentCard({ a, onEdit }) {
       <div className="flex items-start gap-3">
         <AgentAvatar agent={a} size={40} />
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2"><span className="font-heading text-slate-100 font-medium">{a.name}</span>{isCeo && <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 flex items-center gap-1" data-testid={`ceo-badge-${a.id}`}><Crown className="h-3 w-3" />CEO</span>}<StatusDot status={a.status} label /></div>
+          <div className="flex items-center gap-x-2 gap-y-1 flex-wrap"><span className="font-heading text-slate-100 font-medium">{a.name}</span>{isCeo && <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 flex items-center gap-1" data-testid={`ceo-badge-${a.id}`}><Crown className="h-3 w-3" />CEO</span>}<StatusDot status={a.status} label /></div>
           <div className="text-xs text-slate-500 mt-0.5">{meta.vendors[a.vendor]?.label} · {a.plan} plan</div>
         </div>
         <RoleTag role={a.role} />
       </div>
       <div className="flex items-center gap-2 text-xs text-slate-400">
-        {a.runtime === "connector" ? <><Laptop className="h-3.5 w-3.5 text-emerald-400" />Real CLI via connector</> : a.provider_id ? <><KeyRound className="h-3.5 w-3.5 text-violet-400" />Custom provider · {pv?.name || "missing"}</> : <><Cpu className="h-3.5 w-3.5 text-sky-400" />Built-in AI runtime</>}
+        {a.runtime === "cli" ? <><Terminal className="h-3.5 w-3.5 text-emerald-400" />Subscription CLI on this machine</> : a.runtime === "connector" ? <><Laptop className="h-3.5 w-3.5 text-emerald-400" />Real CLI via connector</> : a.provider_id ? <><KeyRound className="h-3.5 w-3.5 text-violet-400" />Custom provider · {pv?.name || "missing"}</> : <><Cpu className="h-3.5 w-3.5 text-sky-400" />Built-in AI runtime</>}
       </div>
       <ModelPicker agent={a} />
       <QuotaBar agent={a} />
@@ -153,6 +160,7 @@ export default function Agents() {
           <DialogHeader><DialogTitle className="font-heading">{edit?.id ? `Edit ${edit.name}` : "Hire an agent"}</DialogTitle></DialogHeader>
           {edit && <AgentFields value={edit} onChange={setEdit} idx="dialog" connectors={connectors} />}
           {edit?.runtime === "connector" && <p className="text-xs text-slate-400">Tasks for this agent run on your machine through the connector using the real CLI. Set it up in Connectors.</p>}
+          {edit?.runtime === "cli" && <p className="text-xs text-slate-400">This agent thinks through the coding agent installed and signed in on this machine, on your own subscription. It answers with text and never edits files on your disk. Its usage limit is shared with every agent on the same subscription.</p>}
           {edit?.runtime === "provider" && <p className="text-xs text-slate-400">This agent thinks with your own API key and model from AI Providers. Shared memory, skills and files are still included in every prompt.</p>}
           <div className="flex justify-end gap-2 mt-2"><Button variant="ghost" onClick={() => setEdit(null)}>Cancel</Button><Button onClick={save} disabled={!edit?.name} className="bg-sky-500 hover:bg-sky-400 text-white" data-testid="agent-save-btn">Save</Button></div>
         </DialogContent>

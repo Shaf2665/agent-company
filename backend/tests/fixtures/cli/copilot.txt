@@ -1,0 +1,2 @@
+{"type": "assistant.message", "data": {"content": "OK", "phase": "final_answer"}}
+{"type": "result", "timestamp": "2026-11-14T08:53:08.133Z", "exitCode": 0, "usage": {"premiumRequests": 1, "totalApiDurationMs": 5917, "sessionDurationMs": 11823, "codeChanges": {"linesAdded": 0, "linesRemoved": 0, "filesModified": []}}}

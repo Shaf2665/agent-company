@@ -16,10 +16,11 @@ import subprocess
 import time
 import urllib.request
 
-CLIS = {"claude_code": ["claude"], "codex": ["codex"], "cursor": ["cursor-agent"], "antigravity": ["gemini", "antigravity"],
-        "hermes": ["hermes"], "openclaw": ["openclaw"], "opencode": ["opencode"], "aider": ["aider"]}
+CLIS = {"claude_code": ["claude"], "codex": ["codex"], "cursor": ["cursor-agent"], "antigravity": ["agy", "gemini", "antigravity"],
+        "copilot": ["copilot"], "hermes": ["hermes"], "openclaw": ["openclaw"], "opencode": ["opencode"], "aider": ["aider"]}
 DEFAULT_MODELS = {"claude_code": ["default", "opus", "sonnet", "haiku"], "codex": ["default", "gpt-5.5", "gpt-5.4"],
                   "cursor": ["default", "auto"], "antigravity": ["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+                  "copilot": ["default", "auto"],
                   "hermes": ["default"], "openclaw": ["default"], "opencode": ["default"], "aider": ["default", "sonnet", "gpt-5"]}
 LIMIT_WORDS = ["usage limit", "rate limit", "quota", "limit reached", "too many requests", "429"]
 HOME = os.path.expanduser("~")
@@ -476,6 +477,10 @@ def command(vendor, exe, model, prompt):
     tpl = os.environ.get(f"AGENTOS_CMD_{vendor.upper()}")  # e.g. 'mycli run --model {model} {prompt}'
     if tpl:
         return [x.replace("{prompt}", prompt).replace("{model}", m or "") for x in shlex.split(tpl)]
+    if vendor == "copilot":
+        return [exe, "-p", prompt, "--allow-all-tools"] + (["--model", m] if m else [])
+    if vendor == "antigravity" and os.path.basename(exe).lower().startswith("agy"):
+        return [exe, "-p=" + prompt] + (["--model", m] if m else [])
     if vendor == "hermes":
         return [exe, "chat", "-q", prompt] + (["-m", m] if m else [])
     if vendor == "openclaw":

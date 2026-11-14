@@ -2,6 +2,7 @@ import os
 import asyncio
 import hashlib
 import logging
+import mimetypes
 import requests
 
 log = logging.getLogger("agentos.storage")
@@ -12,8 +13,21 @@ TEXT_EXT = {"md", "txt", "py", "js", "jsx", "ts", "tsx", "json", "yaml", "yml", 
 storage_key = None
 
 
+def _local(path):
+    """Without an Emergent key, files live in a local folder (AGENTOS_DATA_DIR, else ~/.agentos/files)."""
+    if os.environ.get("EMERGENT_LLM_KEY"):
+        return None
+    root = os.path.realpath(os.environ.get("AGENTOS_DATA_DIR") or os.path.join(os.path.expanduser("~"), ".agentos", "files"))
+    full = os.path.realpath(os.path.join(root, path))
+    if not full.startswith(root + os.sep):
+        raise ValueError("Invalid storage path")
+    return full
+
+
 def init_storage(force=False):
     global storage_key
+    if not os.environ.get("EMERGENT_LLM_KEY"):
+        return None
     if storage_key and not force:
         return storage_key
     r = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": os.environ["EMERGENT_LLM_KEY"]}, timeout=30)
@@ -23,6 +37,12 @@ def init_storage(force=False):
 
 
 def _put(path, data, ctype):
+    full = _local(path)
+    if full:
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as fh:
+            fh.write(data)
+        return {"path": path, "size": len(data)}
     for attempt in range(2):
         r = requests.put(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": init_storage(force=attempt > 0), "Content-Type": ctype},
                          data=data, timeout=120)
@@ -33,6 +53,10 @@ def _put(path, data, ctype):
 
 
 def _get(path):
+    full = _local(path)
+    if full:
+        with open(full, "rb") as fh:
+            return fh.read(), mimetypes.guess_type(full)[0] or "application/octet-stream"
     for attempt in range(2):
         r = requests.get(f"{STORAGE_URL}/objects/{path}", headers={"X-Storage-Key": init_storage(force=attempt > 0)}, timeout=60)
         if r.status_code == 404 and attempt == 0:

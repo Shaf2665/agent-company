@@ -41,6 +41,7 @@ Connector (single-file Python, stdlib only) on user machines / VMs
 | `github.py` | Token lookup, code-block extraction, create/merge/close PR |
 | `shots.py` | Headless Chromium (Playwright) screenshots: shared browser, lazy install, private-host request guard, `capture_for()` attaches desktop+mobile JPEGs to agent prompts and saves them to `/screenshots` |
 | `browser.py` | Agent Browser: SSRF-guarded page proxy (same-origin for inspection), project-drive page serving, page snapshots for agent vision, owner→agent UI change requests |
+| `cli.py` | Subscription CLIs on this machine (`runtime: "cli"`): detection, each vendor's read-only command, output and usage-limit parsing. Pure module, no database |
 | `connector_agent.py` | Downloadable runner: CLI execution, file sync-back, Shared Brain import/export, live watch, preview, undo |
 
 ### Frontend files (`/app/frontend/src`)
@@ -51,7 +52,7 @@ Connector (single-file Python, stdlib only) on user machines / VMs
 - `pages/*`: one file per screen (Overview, Projects, ProjectDetail, Board, Chat, Agents, Brain, Files, Approvals, Usage, Activity, Connectors, Providers, Settings, Onboarding)
 
 ### Data model (MongoDB, string `id` fields, `_id` never returned)
-`workspace` (single doc `id:"main"`, `ceo_id`) · `agents` · `projects` (`stage_index`, `docs[]`, `folders[]`, `auto_pr`) · `tasks` (`status`, `checkpoints[]`, `pr_*`) · `channels` / `messages` · `approvals` (`stage_gate|complete|escalation|merge`) · `activity` · `usage_events` · `resources` (`memory|skill|plugin|mcp`, `project_id|null`, `source`) · `files` (`versions[]`, `is_deleted`) · `commits` · `providers` (api_key never returned) · `connectors` (flags and last_* status) · `connector_jobs`
+`workspace` (single doc `id:"main"`, `ceo_id`) · `agents` · `projects` (`stage_index`, `docs[]`, `folders[]`, `auto_pr`) · `tasks` (`status`, `checkpoints[]`, `pr_*`) · `channels` / `messages` · `approvals` (`stage_gate|complete|escalation|merge`) · `activity` · `usage_events` · `resources` (`memory|skill|plugin|mcp`, `project_id|null`, `source`) · `files` (`versions[]`, `is_deleted`) · `commits` · `providers` (api_key never returned) · `cli_usage` (one per vendor: `windows[]`, `used`, `limit`, `unit`, `source` `live|counted|estimate`) · `connectors` (flags and last_* status) · `connector_jobs`
 
 ---
 
@@ -66,7 +67,8 @@ Connector (single-file Python, stdlib only) on user machines / VMs
 7. **Collaboration protocol in agent output:** `MEMORY: fact` saves to shared memory, `ASK @Name: q` sends a peer consult, `ESCALATE: q` → CEO triage → Owner. In chat, `TASK: title | role` creates a task, and the CEO can use `ASSIGN: title | role | Agent`.
 8. **Connector protocol:** heartbeat (6s) returns flags `import/export/preview/undo`. Poll returns a job (prompt, shared bundle, visible files). The result can report `limit_hit`, which triggers cooldown. Changed files go back through `/connector/upload`.
 9. **Agent Browser:** pages are proxied (`/api/browser/proxy`) or served from the drive (`/api/browser/project/{pid}/{path}`) on the dashboard's origin. The React inspector reads the iframe DOM directly (selector, computed styles, live edits, console). **Send to agent** creates a task with the selector, the HTML and a before → after style diff. Agents get a `LIVE PREVIEW` snapshot (title, headings, text, colors, fonts, CSS variables) of each URL in their task and of the project `preview_url`. Code blocks in deliverables marked `File: path` are saved as real drive files, so they can be previewed. Before each work or review call, `shots.capture_for` renders up to 3 screenshots (first URL desktop+mobile, then a second URL or the agent's own HTML page) and passes them as `ImageContent` to vision models, or as `image_url` parts to custom providers, with a text-only retry.
-10. **Shared Brain sync:**
+10. **Subscription CLI runtime:** an agent with `runtime: "cli"` is run by the backend itself (`cli.run`) through the vendor's installed CLI, in a read-only mode, with the prompt on stdin. It returns text only. After each call `engine.cli_usage_apply` updates that vendor's `cli_usage` record and mirrors it onto every `cli` agent of the vendor (`quota_used`, `quota_limit`, `quota_unit`, `windows`), so scheduling and cooldown keep working per agent. Live windows and counted requests pause the vendor's agents at 100 %; an estimate never does. The first agent created in onboarding is the CEO and always uses this runtime. With a single agent, reviewed tasks finish without peer review.
+11. **Shared Brain sync:**
    - Import from every CLI's native config (deduped by kind+name).
    - Export into each CLI's format, inside marked blocks, with `.agentos.bak` backups.
    - Dry-run preview before pushing, a snapshot on every push, and one-click undo.
@@ -105,7 +107,7 @@ Rules:
 ## 5. Engineering rules (non-negotiable)
 
 - All backend routes are prefixed with `/api`. The backend binds `0.0.0.0:8001`.
-- **Configuration comes only from env vars.** Use `MONGO_URL`, `DB_NAME`, `REACT_APP_BACKEND_URL` and `EMERGENT_LLM_KEY`, plus `GITHUB_TOKEN`. Never hardcode URLs or keys, and never put defaults on required config.
+- **Configuration comes only from env vars.** Use `MONGO_URL`, `DB_NAME`, `REACT_APP_BACKEND_URL` and `EMERGENT_LLM_KEY` (optional when every agent runs on a subscription CLI), plus `GITHUB_TOKEN`. Optional: `AGENTOS_CLI_TIMEOUT`, `AGENTOS_WORKDIR`, `AGENTOS_DATA_DIR`. Never hardcode URLs or keys, and never put defaults on required config.
 - Frontend packages: **yarn only**, never npm. Python packages: `pip install x && pip freeze > requirements.txt`.
 - Never return Mongo `_id` (projection `{"_id": 0}`). Timestamps are UTC ISO strings (`datetime.now(timezone.utc)`).
 - Prefer **soft delete** (`is_deleted`). Hard deletes must be narrowly filtered and triggered by an explicit user action. Workspace reset requires typing `RESET`.
@@ -169,6 +171,7 @@ Summary style: lead with the outcome in one or two sentences, add a few bullets 
 | Want to… | Do this |
 |---|---|
 | Add a coding agent/CLI | `catalog.py` VENDORS (+ plans, colors) and CLI_DEFAULT_MODELS. In `connector_agent.py`: `CLIS`, `command()`, `scan_local()` import and an `export_global()` writer. |
+| Add a subscription CLI (local runtime) | `cli.py`: `VENDORS_CLI`, `EXES`, `build()` (a read-only command; prove it cannot write a file), `parse()`, `_models()`, and `LIVE` if it reports limit windows. Add a captured-output fixture and a parser test in `tests/test_cli.py` |
 | Add a built-in model | `catalog.py` MODELS (provider, label, tier, hint) and add it to vendor `models` lists |
 | Add an LLM provider preset | `catalog.py` PROVIDER_PRESETS (OpenAI-compatible base URL) |
 | Add a lifecycle stage | `catalog.py` SDLC/ADLC (key, name, role, plain `explain`) |

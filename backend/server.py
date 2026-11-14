@@ -22,6 +22,7 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
 import engine  # noqa: E402
+import cli  # noqa: E402
 import github  # noqa: E402
 import storage as store  # noqa: E402
 from engine import iso, uid, now, parse, activity, post_message, project_channel  # noqa: E402
@@ -49,6 +50,7 @@ INDEXES = {
     "files": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("project_id", ASCENDING), ("folder", ASCENDING)], name="proj_folder")],
     "commits": [IndexModel([("project_id", ASCENDING), ("created_at", DESCENDING)], name="proj_time")],
     "providers": [IndexModel([("id", ASCENDING)], name="id", unique=True)],
+    "cli_usage": [IndexModel([("vendor", ASCENDING)], name="vendor", unique=True)],
 }
 
 
@@ -129,6 +131,7 @@ class OnboardIn(BaseModel):
     company_name: str
     agents: List[AgentIn]
     project: Optional[ProjectIn] = None
+    ceo: bool = False  # the first agent becomes CEO and must run on a subscription CLI installed on this machine
 
 
 class SendIn(BaseModel):
@@ -193,25 +196,36 @@ async def reset_workspace(body: ResetIn):
     if body.confirm != "RESET":
         raise HTTPException(400, "Type RESET to confirm")
     for c in ["workspace", "agents", "projects", "tasks", "channels", "messages", "approvals", "activity",
-              "usage_events", "connectors", "connector_jobs", "resources", "files", "commits", "providers"]:
+              "usage_events", "connectors", "connector_jobs", "resources", "files", "commits", "providers", "cli_usage"]:
         await db[c].delete_many({})
     engine.running.clear()
     return {"ok": True}
+
+
+def token_plan(v, plan):
+    """Token quota for agents that do not run on the vendor's own CLI. Copilot's plans count requests, so use a plain token estimate."""
+    return [300000, 24] if v.get("quota_unit") else plan
 
 
 async def make_agent(a: AgentIn):
     v = VENDORS.get(a.vendor)
     if not v or a.role not in ROLES:
         raise HTTPException(400, "Unknown vendor or role")
-    plan = v["plans"].get(a.plan) or list(v["plans"].values())[0]
+    is_cli = a.runtime == "cli"
+    if is_cli and a.vendor not in cli.VENDORS_CLI:
+        raise HTTPException(400, f"{v['label']} cannot run as a subscription CLI on this machine yet")
+    plan = token_plan(v, v["plans"].get(a.plan) or list(v["plans"].values())[0])
     doc = {"id": uid(), "name": a.name, "vendor": a.vendor, "role": a.role, "plan": a.plan,
-           "model": a.model or v["models"][0], "runtime": a.runtime, "connector_id": a.connector_id, "provider_id": a.provider_id,
+           "model": a.model or ("default" if is_cli else v["models"][0]), "runtime": a.runtime, "connector_id": a.connector_id, "provider_id": a.provider_id,
            "quota_limit": a.quota_limit or plan[0], "window_hours": a.window_hours or plan[1], "quota_used": 0,
            "reset_at": iso(now() + timedelta(hours=a.window_hours or plan[1])), "status": "idle", "enabled": True,
            "current_task_id": None, "stats": {"tasks_done": 0, "reviews": 0, "approved": 0, "rework": 0, "tokens": 0, "score": 80},
            "created_at": iso()}
     await db.agents.insert_one(doc)
     await db.channels.insert_one({"id": uid(), "name": a.name, "kind": "dm", "agent_id": doc["id"], "created_at": iso()})
+    if is_cli:  # quota comes from the subscription's shared usage record, not from this agent's plan
+        await engine.cli_usage_apply(a.vendor, {}, a.plan)
+        return await db.agents.find_one({"id": doc["id"]}, P)
     doc.pop("_id", None)
     return doc
 
@@ -230,12 +244,21 @@ async def make_project(p: ProjectIn):
 
 @api.post("/onboarding")
 async def onboarding(body: OnboardIn):
+    if body.ceo:
+        first = body.agents[0] if body.agents else None
+        if not first or first.runtime != "cli" or first.vendor not in cli.VENDORS_CLI:
+            raise HTTPException(400, "The CEO must run on a coding-agent CLI installed on this machine")
+        found = next((c for c in await asyncio.to_thread(cli.detect) if c["vendor"] == first.vendor), None)
+        if not found or not found["installed"]:
+            raise HTTPException(400, f"{VENDORS[first.vendor]['label']} was not found on this machine")
     await db.workspace.update_one({"id": "main"}, {"$set": {"id": "main", "company_name": body.company_name, "onboarded": True,
                                                            "created_at": iso()}}, upsert=True)
     if not await db.channels.find_one({"name": "general", "kind": "channel"}):
         await db.channels.insert_one({"id": uid(), "name": "general", "kind": "channel", "created_at": iso()})
-    for a in body.agents:
-        await make_agent(a)
+    made = [await make_agent(a) for a in body.agents]
+    if body.ceo:
+        await db.workspace.update_one({"id": "main"}, {"$set": {"ceo_id": made[0]["id"]}})
+        await activity("ceo", f"{made[0]['name']} is the CEO, running on {VENDORS[made[0]['vendor']]['label']}", made[0]["id"])
     project = await make_project(body.project) if body.project else None
     await activity("workspace", f"{body.company_name} is open for business with {len(body.agents)} AI employees")
     return {"ok": True, "project": project}
@@ -253,7 +276,7 @@ def recommendations(agents, tasks, approvals, projects):
     if cool and len(cool) == len(agents):
         recs.append({"kind": "quota", "text": "All agents are cooling down. Work resumes automatically at the next reset", "link": "/usage"})
     for a in agents:
-        if a["status"] != "cooldown" and a["quota_used"] / max(1, a["quota_limit"]) > 0.8:
+        if a["status"] != "cooldown" and not a.get("quota_soft") and a["quota_used"] / max(1, a["quota_limit"]) > 0.8:
             recs.append({"kind": "quota", "text": f"{a['name']} has used over 80% of its quota", "link": "/usage"})
     for p in projects:
         if not p.get("autopilot") and p["status"] == "active":
@@ -310,12 +333,22 @@ async def patch_agent(aid: str, body: AgentPatch):
     agent = await db.agents.find_one({"id": aid}, P)
     if not agent:
         raise HTTPException(404, "Agent not found")
+    to_cli = (body.runtime or agent.get("runtime")) == "cli"
+    if to_cli and agent["vendor"] not in cli.VENDORS_CLI:
+        raise HTTPException(400, f"{VENDORS[agent['vendor']]['label']} cannot run as a subscription CLI on this machine yet")
+    if agent.get("runtime") == "cli" and not to_cli:  # back to a per-agent token quota
+        name = upd.get("plan") if upd.get("plan") in VENDORS[agent["vendor"]]["plans"] else list(VENDORS[agent["vendor"]]["plans"])[0]
+        limit, hours = token_plan(VENDORS[agent["vendor"]], VENDORS[agent["vendor"]]["plans"][name])
+        upd.update(plan=name, quota_limit=limit, window_hours=hours, quota_used=0, quota_unit="tokens", windows=[], quota_soft=False,
+                   reset_at=iso(now() + timedelta(hours=hours)))
     if "plan" in upd and "quota_limit" not in upd:
         plan = VENDORS[agent["vendor"]]["plans"].get(upd["plan"])
         if plan:
-            upd["quota_limit"], upd["window_hours"] = plan
+            upd["quota_limit"], upd["window_hours"] = token_plan(VENDORS[agent["vendor"]], plan)
     if upd:
         await db.agents.update_one({"id": aid}, {"$set": upd})
+    if to_cli:
+        await engine.cli_usage_apply(agent["vendor"], {}, upd.get("plan"))
     if "model" in upd:
         await activity("config", f"{agent['name']} now uses model {upd['model']}", aid)
     if upd.get("enabled") is False:
@@ -341,6 +374,9 @@ async def agent_models(aid: str):
     if a.get("provider_id"):
         pv = await db.providers.find_one({"id": a["provider_id"]}, P) or {}
         return {"source": pv.get("name", "provider"), "models": [{"id": m, "label": m} for m in pv.get("models", [])] or [{"id": "default", "label": "default"}]}
+    if a.get("runtime") == "cli":
+        found = next((c for c in await asyncio.to_thread(cli.detect) if c["vendor"] == a["vendor"]), None) or {}
+        return {"source": "CLI on this machine", "models": [{"id": m, "label": m} for m in found.get("models") or ["default"]]}
     if a.get("runtime") == "connector":
         c = await db.connectors.find_one({"id": a.get("connector_id")}, P) or {}
         found = next((x for x in c.get("clis", []) if x.get("vendor") == a["vendor"]), None)
@@ -587,8 +623,8 @@ async def send_message(cid: str, body: SendIn):
         prompt = f"Conversation so far:\n{transcript}\n\nReply as {agent['name']}."
         buf = []
         try:
-            if agent.get("provider_id"):
-                full = await engine.provider_complete(agent["provider_id"], agent.get("model"), system, prompt)
+            if agent.get("provider_id") or agent.get("runtime") == "cli":
+                full = await engine.agent_complete(agent, system, prompt)
                 buf.append(full)
                 yield sse({"type": "delta", "text": full})
             else:
@@ -697,13 +733,41 @@ async def usage():
         series.append(row)
     by_model = await db.usage_events.aggregate([{"$group": {"_id": "$model", "t": {"$sum": "$tokens"}, "calls": {"$sum": 1}}}]).to_list(50)
     by_kind = await db.usage_events.aggregate([{"$group": {"_id": "$kind", "t": {"$sum": "$tokens"}}}]).to_list(20)
-    return {"agents": agents, "series": series, "by_model": [{"model": r["_id"], "tokens": r["t"], "calls": r["calls"]} for r in by_model],
+    vendors = {a["vendor"] for a in agents if a.get("runtime") == "cli"}
+    subs = [{**u, "label": VENDORS[u["vendor"]]["label"], "color": VENDORS[u["vendor"]]["color"]}
+            for u in await db.cli_usage.find({"vendor": {"$in": list(vendors)}}, P).to_list(20)]
+    return {"agents": agents, "subscriptions": subs, "series": series, "by_model": [{"model": r["_id"], "tokens": r["t"], "calls": r["calls"]} for r in by_model],
             "by_kind": [{"kind": r["_id"], "tokens": r["t"]} for r in by_kind]}
 
 
 @api.get("/orchestrator")
 async def orchestrator():
     return {"running": list(engine.running), "max_parallel": engine.MAX_PARALLEL}
+
+
+# ---------- subscription CLIs on this machine ----------
+class CliTestIn(BaseModel):
+    vendor: str
+    model: str = "default"
+    plan: Optional[str] = None
+
+
+@api.get("/cli/detect")
+async def cli_detect(refresh: bool = False):
+    found = await asyncio.to_thread(cli.detect, refresh)
+    return [{"vendor": c["vendor"], "installed": c["installed"], "models": c["models"], "live": c["vendor"] in cli.LIVE,
+             "label": VENDORS[c["vendor"]]["label"], "color": VENDORS[c["vendor"]]["color"], "plans": VENDORS[c["vendor"]]["plans"],
+             "quota_unit": VENDORS[c["vendor"]].get("quota_unit", "tokens")} for c in found]
+
+
+@api.post("/cli/test")
+async def cli_test(body: CliTestIn):
+    """One tiny real request: proves the CLI is installed and signed in, and reads the subscription's current limits."""
+    if body.vendor not in cli.VENDORS_CLI:
+        raise HTTPException(400, "Unknown subscription CLI")
+    res = await asyncio.to_thread(cli.run, body.vendor, body.model, "Reply with exactly: OK", 180)
+    usage = await engine.cli_usage_apply(body.vendor, res, body.plan) if res["ok"] or res["limit_hit"] else None
+    return {"ok": res["ok"], "reply": res["text"], "error": res["error"], "usage": usage}
 
 
 # ---------- connectors ----------

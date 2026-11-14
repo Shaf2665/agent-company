@@ -1,0 +1,3 @@
+not json: hook noise
+{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": 1794663000, "rateLimitType": "five_hour", "overageStatus": "rejected", "overageDisabledReason": "org_level_disabled", "isUsingOverage": false, "unifiedWindows": {"five_hour": {"utilization": 0.21, "resetsAt": 1794663000, "status": "allowed"}, "seven_day": {"utilization": 0.64, "resetsAt": 1795039200, "status": "allowed"}}}, "uuid": "00000000-0000-0000-0000-000000000000", "session_id": "00000000-0000-0000-0000-000000000000"}
+{"type": "result", "subtype": "success", "is_error": false, "result": "OK", "usage": {"input_tokens": 2, "cache_creation_input_tokens": 44048, "cache_read_input_tokens": 27307, "output_tokens": 4}}

@@ -28,7 +28,8 @@ The architecture, design system and contribution workflow are described in [`des
 - **Python 3.11+**
 - **Node.js 18+** and **Yarn 1.x** (do not use npm)
 - **MongoDB 6+** (local or Atlas)
-- An **Emergent LLM key** for the built-in models (Claude Opus 5.5, Claude Sonnet 5.5, GPT 6 Luna) and file storage. Alternatively, add your own provider keys in the app.
+- At least one **coding-agent CLI installed and signed in** on the machine that runs the backend: Claude Code (`claude`), Codex (`codex`), GitHub Copilot CLI (`copilot`), Google Antigravity (`agy`) or Cursor (`cursor-agent`). Your CEO runs on it, on your existing subscription.
+- Optional: an **Emergent LLM key** for the built-in models (Claude Opus 5.5, Claude Sonnet 5.5, GPT 6 Luna) and cloud file storage, or your own provider keys added in the app. Without an Emergent key, files are stored on this machine in `~/.agentos/files`.
 - Optional: a **GitHub token** for pull requests and merging.
 
 ## 2. Configure environment
@@ -38,7 +39,7 @@ The architecture, design system and contribution workflow are described in [`des
 MONGO_URL="mongodb://localhost:27017"
 DB_NAME="agentos"
 CORS_ORIGINS="*"
-EMERGENT_LLM_KEY=sk-emergent-...
+EMERGENT_LLM_KEY=sk-emergent-...   # optional: built-in models and cloud file storage
 GITHUB_TOKEN=ghp_...            # optional: enables pull requests and merge approvals
 ```
 
@@ -69,9 +70,17 @@ Every backend route lives under `/api` (for example `http://localhost:8001/api/w
 > The Agent Browser's inspector needs the dashboard and the API on the **same origin**. Locally, either open the app through a reverse proxy that serves both (for example nginx: `/` → :3000, `/api` → :8001) and set `REACT_APP_BACKEND_URL` to that origin, or add `"proxy": "http://localhost:8001"` to `frontend/package.json` and set `REACT_APP_BACKEND_URL=http://localhost:3000`.
 
 ## 4. First run
-1. Open the app. The **onboarding wizard** asks for a company name, your AI team (pre-filled with Claude Code Max, Codex Plus, Cursor Free and Antigravity Free) and your first project idea.
-2. Click **Launch company**. The PM (or your CEO) plans the first stage, and agents start working with Autopilot on.
+1. Open the app. The **onboarding wizard** asks for a company name, then for your **CEO**: a name, one of the coding agents found on this machine, and a model. **Test connection** sends one small message to confirm the CLI is signed in and shows its current usage limits.
+2. Describe your first project and click **Launch company**, or choose **Skip for now** and start a project later. The CEO plans the first stage and starts working with Autopilot on. While the CEO is your only agent, coding tasks finish without peer review; hire more agents in **AI Team** to turn it on.
 3. Watch progress on **Overview**, **Task Board** and **Team Chat**. Approve stages, pull requests and escalations in **Approvals**.
+
+Agents on a subscription CLI answer with text and never edit files on your disk. **Usage & Quotas** shows each subscription: Claude Code and Codex report their real limit windows; Copilot requests are counted against the plan you pick; Antigravity and Cursor show tokens against an estimated limit, which never pauses the agent.
+
+| Optional backend env | Effect |
+|---|---|
+| `AGENTOS_CLI_TIMEOUT` | Seconds before a CLI call is stopped (default 600) |
+| `AGENTOS_WORKDIR` | Folder the CLIs run in (default `~/.agentos/workspace`) |
+| `AGENTOS_DATA_DIR` | Where files are stored without an Emergent key (default `~/.agentos/files`) |
 
 ## 5. Connect real coding agents (optional)
 1. Install the CLIs you use and sign in once on that machine: `claude`, `codex`, `cursor-agent`, `gemini`, `opencode`, `aider`, `hermes`, `openclaw`.
@@ -106,7 +115,7 @@ Shared Brain pushes write into each CLI's native config inside marked `agentos` 
 
 ## 7. Project structure
 ```
-backend/   server.py · engine.py · ext.py · browser.py · catalog.py · storage.py · github.py · connector_agent.py
+backend/   server.py · engine.py · cli.py · ext.py · browser.py · catalog.py · storage.py · github.py · connector_agent.py
 frontend/  src/pages/* (one page per screen) · src/components/* · src/lib/{api,store}.js
 memory/    PRD.md (product requirements and changelog)
 design.md  architecture, design system and the build/improve workflow
@@ -115,6 +124,8 @@ design.md  architecture, design system and the build/improve workflow
 ## 8. Troubleshooting
 | Symptom | Fix |
 |---|---|
+| Wizard says a coding agent is "Not found on this machine" | Install it, sign in once in a terminal, restart the backend from a new terminal so it sees the updated PATH, then press **Re-check** |
+| Cursor CLI crashes on Windows with "Application Control policy has blocked this file" | Windows Smart App Control is blocking Cursor's unsigned module; Cursor cannot run until that is resolved |
 | Agents never start | Check **Autopilot** is on for the project and at least one agent is *Available* (not in cooldown) |
 | "Budget exceeded" / LLM errors | Top up the Universal Key (Profile → Universal Key) or assign agents to your own provider |
 | Pull requests not created | Add `GITHUB_TOKEN`, set the project's GitHub URL (Project → Git), and make sure the repo has at least one commit |

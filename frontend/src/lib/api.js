@@ -37,7 +37,7 @@ export function countdown(ts) {
   const s = Math.floor((new Date(ts).getTime() - Date.now()) / 1000);
   if (s <= 0) return "resetting…";
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
-  return h ? `${h}h ${m}m` : `${m}m ${sec}s`;
+  return h >= 48 ? `${Math.floor(h / 24)}d ${h % 24}h` : h ? `${h}h ${m}m` : `${m}m ${sec}s`;
 }
 
 export const fmt = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : `${n || 0}`);
