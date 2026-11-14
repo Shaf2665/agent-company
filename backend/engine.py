@@ -9,6 +9,7 @@ import httpx
 from emergentintegrations.llm.chat import LlmChat, UserMessage, TextDelta, StreamDone
 from catalog import MODELS, ROLES, REVIEWED_ROLES, stages_for
 import storage
+import github
 
 log = logging.getLogger("agentos.engine")
 MAX_PARALLEL = 3
@@ -246,6 +247,7 @@ def work_system(agent, comp, is_ceo=False):
     return (f"You are {agent['name']}, the {title} at {comp.rstrip('*')}, a software company staffed by AI agents. "
             f"Your duty: {r['duty']} You report to {boss}. Work like a senior professional. "
             "Deliver concrete, well-structured output in Markdown, under 450 words. "
+            "When you write code, put each file in its own fenced block directly preceded by a line 'File: path/to/file.ext' (repo-relative) — these become commits. "
             "Collaboration tools (put each on its own line at the END of your reply): "
             "'MEMORY: <fact>' saves a durable fact/decision to the team's shared project memory; "
             "'ASK @Name: <question>' asks a teammate, whose answer is shared with the whole team. "
@@ -395,6 +397,8 @@ async def finalize(task_id, agent_id, mode, out):
                                                                  "assignee_id": task.get("author_id")}, "$push": {"checkpoints": note}})
             await db.agents.update_one({"id": task.get("author_id")}, {"$inc": {"stats.approved": 1}})
             await post_message(ch, "agent", agent_id, f"Reviewed **{task['title']}** by {author.get('name', 'teammate')} — approved.\n\n{out[:300]}")
+            if task["role"] in REVIEWED_ROLES:
+                asyncio.create_task(open_pr(task_id, auto=True))
         else:
             status = "assigned"
             await db.tasks.update_one({"id": task_id}, {"$set": {"status": "assigned", "assignee_id": task.get("author_id"),
@@ -405,6 +409,35 @@ async def finalize(task_id, agent_id, mode, out):
         await activity("review", f"{agent['name']} {'approved' if approve else 'requested changes on'} \"{task['title']}\"", agent_id, pid)
     if status == "done":
         await check_stage(pid)
+
+
+async def open_pr(task_id, auto=False):
+    task = await db.tasks.find_one({"id": task_id}, {"_id": 0})
+    p = await db.projects.find_one({"id": task["project_id"]}, {"_id": 0, "docs": 0})
+    if auto and (p.get("auto_pr") is False or not github.token() or not github.parse_repo(p.get("repo_url"))):
+        return None
+    author = await db.agents.find_one({"id": task.get("author_id")}, {"_id": 0}) or {"name": "agent"}
+    reviewer = await db.agents.find_one({"id": task.get("reviewer_id")}, {"_id": 0, "name": 1}) or {}
+    slug = re.sub(r"[^a-z0-9]+", "-", task["title"].lower()).strip("-")[:40] or "task"
+    branch = f"agentos/{re.sub(r'[^a-z0-9]+', '-', author['name'].lower())}/{slug}-{task_id[:6]}"
+    files = github.extract_files(task.get("output", ""), f".agentos/deliverables/{task['stage_key']}/{slug}.md")
+    reviews = "\n".join(f"- **{c['by']}**: {c['text'][:300]}" for c in task.get("checkpoints", []) if c["kind"] == "review")
+    body = (f"Created by **{author['name']}** ({ROLES.get(author.get('role'), {}).get('label', 'agent')}) via AgentOS.\n\n"
+            f"**Task:** {task['title']}\n\n{task['description'][:800]}\n\n**Peer review** ({reviewer.get('name', 'n/a')}):\n{reviews or '- n/a'}\n\n"
+            f"Files: {', '.join(files)}")
+    ch = await project_channel(p["id"])
+    try:
+        url, num = await github.create_pr(p["repo_url"], branch, f"[AgentOS] {task['title'][:80]}", body, files)
+    except Exception as e:
+        await db.tasks.update_one({"id": task_id}, {"$set": {"pr_error": str(e)[:200]}})
+        await activity("git", f"PR for \"{task['title']}\" failed: {str(e)[:120]}", task.get("author_id"), p["id"])
+        if not auto:
+            raise
+        return None
+    await db.tasks.update_one({"id": task_id}, {"$set": {"pr_url": url, "pr_number": num, "pr_branch": branch, "pr_error": None}})
+    await post_message(ch, "agent", task.get("author_id"), f"Opened PR #{num} for **{task['title']}** on branch `{branch}`: {url}")
+    await activity("git", f"{author['name']} opened PR #{num} for \"{task['title']}\"", task.get("author_id"), p["id"])
+    return url
 
 
 async def add_memory(project_id, content, by):

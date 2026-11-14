@@ -11,7 +11,7 @@ from typing import List, Optional
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, APIRouter, HTTPException, Query
+from fastapi import FastAPI, APIRouter, HTTPException, Query, UploadFile, File, Form
 from fastapi.responses import StreamingResponse, PlainTextResponse, Response
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel
@@ -22,6 +22,8 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
 import engine  # noqa: E402
+import github  # noqa: E402
+import storage as store  # noqa: E402
 from engine import iso, uid, now, parse, activity, post_message, project_channel  # noqa: E402
 from catalog import MODELS, VENDORS, ROLES, SDLC, ADLC, CLI_DEFAULT_MODELS, stages_for  # noqa: E402
 from emergentintegrations.llm.chat import UserMessage, TextDelta, StreamDone  # noqa: E402
@@ -104,6 +106,7 @@ class ProjectPatch(BaseModel):
     description: Optional[str] = None
     repo_url: Optional[str] = None
     autopilot: Optional[bool] = None
+    auto_pr: Optional[bool] = None
 
 
 class TaskIn(BaseModel):
@@ -415,8 +418,8 @@ async def project_git(pid: str):
         return {"connected": False, "reason": "Add a GitHub repository URL to this project to see branches and commits."}
     owner, repo = m.group(1), m.group(2)
     headers = {"Accept": "application/vnd.github+json"}
-    if os.environ.get("GITHUB_TOKEN"):
-        headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+    if github.token():
+        headers["Authorization"] = f"Bearer {github.token()}"
     base = f"https://api.github.com/repos/{owner}/{repo}"
     async with httpx.AsyncClient(timeout=10, headers=headers) as h:
         r = await h.get(base)
@@ -425,7 +428,7 @@ async def project_git(pid: str):
         info = r.json()
         br, cm, pr = await asyncio.gather(h.get(f"{base}/branches?per_page=10"), h.get(f"{base}/commits?per_page=8"),
                                           h.get(f"{base}/pulls?per_page=5"))
-    return {"connected": True, "authenticated": bool(os.environ.get("GITHUB_TOKEN")), "repo": info["full_name"],
+    return {"connected": True, "authenticated": bool(github.token()), "repo": info["full_name"],
             "default_branch": info.get("default_branch"), "stars": info.get("stargazers_count"),
             "branches": [b["name"] for b in br.json()] if br.status_code == 200 else [],
             "commits": [{"sha": c["sha"][:7], "message": c["commit"]["message"].split("\n")[0], "author": c["commit"]["author"]["name"],
@@ -483,6 +486,23 @@ async def patch_task(tid: str, body: TaskPatch):
     if upd.get("status") == "done":
         await engine.check_stage(t["project_id"])
     return await db.tasks.find_one({"id": tid}, P)
+
+
+@api.post("/tasks/{tid}/pr")
+async def task_pr(tid: str):
+    t = await db.tasks.find_one({"id": tid}, P)
+    if not t or not t.get("output"):
+        raise HTTPException(400, "Task has no deliverable yet")
+    try:
+        url = await engine.open_pr(tid)
+    except Exception as e:
+        raise HTTPException(400, str(e)[:200])
+    return {"pr_url": url}
+
+
+@api.get("/github/status")
+async def github_status():
+    return {"has_token": bool(github.token())}
 
 
 # ---------- chat ----------
@@ -733,6 +753,27 @@ async def poll(body: PollIn):
     return {"job": job}
 
 
+@api.post("/connector/upload")
+async def connector_upload(token: str = Form(...), job_id: str = Form(...), path: str = Form(...), file: UploadFile = File(...)):
+    c = await conn_by_token(token)
+    job = await db.connector_jobs.find_one({"id": job_id, "connector_id": c["id"]}, P)
+    if not job or not job.get("project_id"):
+        raise HTTPException(404, "Job not found")
+    data = await file.read()
+    if len(data) > 10 * 1024 * 1024:
+        raise HTTPException(413, "File too large to sync")
+    agent = await db.agents.find_one({"id": job["agent_id"]}, P) or {"name": c["name"]}
+    task = await db.tasks.find_one({"id": job["task_id"]}, {"_id": 0, "title": 1}) or {}
+    rel = path.replace("\\", "/").lstrip("/")
+    folder, name = ("/" + rel.rsplit("/", 1)[0]) if "/" in rel else "/", rel.rsplit("/", 1)[-1]
+    if ".." in rel or not name:
+        raise HTTPException(400, "Invalid path")
+    fid, ver = await store.save_file(db, job["project_id"], folder, name, data, file.content_type or "application/octet-stream",
+                                     agent["name"], f"{agent['name']} synced from {c.get('machine') or c['name']}: {task.get('title', '')[:60]}", uid, iso)
+    await db.connector_jobs.update_one({"id": job_id}, {"$push": {"synced": {"path": rel, "version": ver}}})
+    return {"ok": True, "file_id": fid, "version": ver}
+
+
 @api.get("/connector/files/{fid}")
 async def connector_file(fid: str, token: str):
     await conn_by_token(token)
@@ -752,6 +793,9 @@ async def connector_result(body: ResultIn):
     engine.running.discard(job["task_id"])
     await db.agents.update_one({"id": agent["id"], "status": "working"}, {"$set": {"status": "idle", "current_task_id": None}})
     await engine.record_usage(agent, engine.est_tokens(job["prompt"], body.output), agent.get("model"), job["mode"])
+    synced = (await db.connector_jobs.find_one({"id": job["id"]}, {"_id": 0, "synced": 1}) or {}).get("synced", [])
+    if synced:
+        await activity("files", f"{agent['name']} synced {len(synced)} changed file(s) back to the shared drive", agent["id"], job.get("project_id"))
     if body.limit_hit:
         await db.tasks.update_one({"id": job["task_id"]}, {"$push": {"checkpoints": {"at": iso(), "kind": "partial", "by": agent["name"], "text": body.output[:1500]}}})
         await engine.cooldown(agent["id"], "CLI reported usage limit")

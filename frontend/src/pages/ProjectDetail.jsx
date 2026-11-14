@@ -15,11 +15,17 @@ import TaskSheet from "../components/TaskSheet";
 import { Sel } from "./Agents";
 import { ActivityFeed } from "./Overview";
 
-function GitPanel({ pid, repo, onSave }) {
+function GitPanel({ pid, repo, autoPr, onSave, onToggle }) {
   const [git] = usePoll(`/projects/${pid}/git`, 60000);
+  const [gh] = usePoll("/github/status", 30000);
   const [url, setUrl] = useState(repo);
   return (
     <div className="space-y-4">
+      <Card className="p-4 flex items-center gap-3" data-testid="auto-pr-card">
+        <div className="flex-1"><div className="text-sm text-slate-200">Agents open a pull request for every approved coding task</div>
+          <div className="text-xs text-slate-500 mt-0.5">{gh?.has_token ? "GitHub connected — each task gets its own branch (agentos/<agent>/<task>) and PR." : "Add a GitHub token to turn this on. Public repos are still readable without one."}</div></div>
+        <Switch checked={autoPr !== false} onCheckedChange={onToggle} disabled={!gh?.has_token} data-testid="auto-pr-switch" />
+      </Card>
       <div className="flex gap-2"><Input data-testid="repo-url-input" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://github.com/owner/repo" className="bg-white/[0.03] border-white/10" /><Button variant="secondary" onClick={() => onSave(url)} data-testid="repo-save-btn">Save</Button></div>
       {!git ? <Loader2 className="h-4 w-4 animate-spin text-slate-500" /> : !git.connected ? <p className="text-sm text-slate-500" data-testid="git-status">{git.reason}</p> : (
         <div className="grid md:grid-cols-2 gap-4" data-testid="git-panel">
@@ -124,7 +130,7 @@ export default function ProjectDetail() {
             </details>
           ))}
         </TabsContent>
-        <TabsContent value="git" className="mt-4"><GitPanel pid={id} repo={p.repo_url} onSave={(repo_url) => patch({ repo_url })} /></TabsContent>
+        <TabsContent value="git" className="mt-4"><GitPanel pid={id} repo={p.repo_url} autoPr={p.auto_pr} onSave={(repo_url) => patch({ repo_url })} onToggle={(auto_pr) => patch({ auto_pr })} /></TabsContent>
         <TabsContent value="activity" className="mt-4"><Card className="p-4"><ActivityFeed items={act} byId={byId} /></Card></TabsContent>
       </Tabs>
       <TaskSheet taskId={sel} onClose={() => setSel(null)} onChange={reload} />

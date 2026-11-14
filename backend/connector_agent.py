@@ -65,6 +65,67 @@ def command(vendor, exe, model, prompt):
     return [exe, "-p", prompt] + (["-m", m] if m else [])
 
 
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build", ".cache", ".idea", ".vscode"}
+BUNDLE = {"AGENTS.md", "CLAUDE.md", "GEMINI.md", ".mcp.json", ".cursor/mcp.json"}
+MAX_SYNC_BYTES = 10 * 1024 * 1024
+
+
+def snapshot(root):
+    snap = {}
+    for d, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
+        for f in files:
+            full = os.path.join(d, f)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if rel in BUNDLE or (rel.startswith(".agentos/") and rel.endswith(".v")):
+                continue
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            snap[rel] = (st.st_size, st.st_mtime_ns)
+            if len(snap) > 20000:
+                return snap
+    return snap
+
+
+def drive_path(rel):
+    # files pulled from the shared drive go back to their original folder; everything else lands in /workspace
+    return rel[len(".agentos/files/"):] if rel.startswith(".agentos/files/") else "workspace/" + rel
+
+
+def upload(server, token, job_id, path, full):
+    boundary = "----agentos" + str(int(time.time() * 1000))
+    with open(full, "rb") as fh:
+        data = fh.read()
+    parts = []
+    for k, v in {"token": token, "job_id": job_id, "path": path}.items():
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{os.path.basename(full)}"\r\n'
+                 f'Content-Type: application/octet-stream\r\n\r\n'.encode() + data + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    req = urllib.request.Request(server.rstrip("/") + "/api/connector/upload", data=b"".join(parts), method="POST",
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
+def sync_back(server, token, workdir, job, before):
+    after = snapshot(workdir)
+    changed = [rel for rel, sig in after.items() if before.get(rel) != sig and sig[0] <= MAX_SYNC_BYTES][:50]
+    for rel in changed:
+        try:
+            upload(server, token, job["id"], drive_path(rel), os.path.join(workdir, rel))
+            if rel.startswith(".agentos/files/"):
+                stamp = os.path.join(workdir, rel) + ".v"
+                if os.path.exists(stamp):
+                    os.remove(stamp)
+        except Exception as e:
+            print(f"[agentos] sync-back failed for {rel}: {e}")
+    if changed:
+        print(f"[agentos] synced {len(changed)} changed file(s) back to the shared drive")
+
+
 def sync(server, token, workdir, job):
     """Writes the shared memory/skills/MCP bundle and the project's shared files so every CLI sees the same context."""
     for rel, text in (job.get("bundle") or {}).items():
@@ -92,6 +153,7 @@ def main():
     ap.add_argument("--token", required=True)
     ap.add_argument("--workdir", default=os.getcwd())
     ap.add_argument("--timeout", type=int, default=1800)
+    ap.add_argument("--no-sync-back", action="store_true", help="don't upload files changed by agents")
     a = ap.parse_args()
     clis = detect()
     print(f"[agentos] detected CLIs: {[c['vendor'] for c in clis] or 'none'}; workdir={a.workdir}")
@@ -112,6 +174,7 @@ def main():
                                                      "output": f"CLI for {job['vendor']} is not installed on this machine"})
                 continue
             sync(a.server, a.token, a.workdir, job)
+            before = snapshot(a.workdir)
             print(f"[agentos] running {job['vendor']} for task {job['task_id']}")
             try:
                 p = subprocess.run(command(job["vendor"], cli["exe"], job.get("model"), job["prompt"]), cwd=a.workdir,
@@ -120,6 +183,8 @@ def main():
             except subprocess.TimeoutExpired as e:
                 out, ok = (e.stdout or "") if isinstance(e.stdout, str) else "", False
             limit = (not ok) and any(w in out.lower() for w in LIMIT_WORDS)
+            if not a.no_sync_back:
+                sync_back(a.server, a.token, a.workdir, job, before)
             post(a.server, "/connector/result", {"token": a.token, "job_id": job["id"], "ok": ok, "limit_hit": limit,
                                                  "output": out.strip() or "(no output)"})
         except Exception as e:

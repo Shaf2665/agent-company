@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { History, Send } from "lucide-react";
+import { History, Send, GitPullRequest } from "lucide-react";
 import { toast } from "sonner";
 import { api, timeAgo } from "../lib/api";
 import { useStore } from "../lib/store";
@@ -26,6 +26,13 @@ export default function TaskSheet({ taskId, onClose, onChange }) {
     try { const r = await api.patch(`/tasks/${taskId}`, body); setT(r.data); onChange?.(); toast.success(msg); }
     catch (e) { toast.error(e.response?.data?.detail || "Could not update task"); }
   };
+  const [prBusy, setPrBusy] = useState(false);
+  const openPr = async () => {
+    setPrBusy(true);
+    try { const r = await api.post(`/tasks/${taskId}/pr`); toast.success("Pull request opened"); setT({ ...t, pr_url: r.data.pr_url }); onChange?.(); }
+    catch (e) { toast.error(e.response?.data?.detail || "Could not open PR"); }
+    setPrBusy(false);
+  };
   const a = t && byId[t.assignee_id];
   return (
     <Sheet open={!!taskId} onOpenChange={(o) => !o && onClose()}>
@@ -49,6 +56,14 @@ export default function TaskSheet({ taskId, onClose, onChange }) {
               <Textarea data-testid="task-note-input" rows={2} placeholder="Leave guidance for the agent…" value={note} onChange={(e) => setNote(e.target.value)} className="bg-white/[0.03] border-white/10 text-sm" />
               <Button size="icon" aria-label="Add note" data-testid="task-note-btn" disabled={!note} onClick={() => { patch({ note }, "Note added"); setNote(""); }} className="bg-sky-500 hover:bg-sky-400 shrink-0"><Send className="h-4 w-4" /></Button>
             </div>
+            {t.output && (
+              <div className="mt-5 p-3 rounded-lg bg-white/[0.02] border border-white/5 flex items-center gap-3" data-testid="task-pr-section">
+                <GitPullRequest className="h-4 w-4 text-emerald-400 shrink-0" />
+                {t.pr_url ? <a href={t.pr_url} target="_blank" rel="noreferrer" className="text-sm text-emerald-300 hover:underline truncate" data-testid="task-pr-link">PR #{t.pr_number} · {t.pr_branch}</a>
+                  : <span className="text-xs text-slate-400 flex-1">{t.pr_error || "No pull request yet. Approved coding tasks open one automatically."}</span>}
+                {!t.pr_url && <Button size="sm" variant="secondary" disabled={prBusy} onClick={openPr} className="ml-auto shrink-0" data-testid="task-open-pr-btn">{prBusy ? "Opening…" : "Open PR"}</Button>}
+              </div>
+            )}
             {t.output && (
               <div className="mt-6"><div className="text-[10px] font-mono uppercase tracking-widest text-slate-500 mb-2">Deliverable</div>
                 <div className="text-sm text-slate-300 prose-out p-4 rounded-lg bg-black/30 border border-white/5 max-h-80 overflow-y-auto" data-testid="task-output">{t.output}</div></div>
