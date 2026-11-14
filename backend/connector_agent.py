@@ -5,6 +5,7 @@ Usage:  python3 agentos_connector.py --server https://YOUR-AGENTOS-URL --token a
 Only the Python standard library is needed. Sign in to each CLI once on this machine before starting.
 """
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -102,7 +103,9 @@ def norm_mcp(name, c, source):
 
 def parse_mcp_json(data, source):
     data = data or {}
-    servers = data.get("mcpServers") or data.get("mcp") or {}
+    servers = data.get("mcpServers") or data.get("mcp_servers") or data.get("mcp") or {}
+    if isinstance(servers.get("servers"), dict):  # openclaw: {"mcp": {"servers": {...}}}
+        servers = servers["servers"]
     return [norm_mcp(n, c, source) for n, c in servers.items() if isinstance(c, dict)]
 
 
@@ -132,7 +135,7 @@ def parse_named_file(filename, text):
     if low == "skill.md" or (low.endswith(".md") and text.startswith("---")):
         return [parse_skill(text, os.path.splitext(os.path.basename(filename))[0], "import")]
     if low.endswith((".md", ".txt", ".mdc")):
-        label = {"claude.md": "Claude Code", "agents.md": "AGENTS.md", "gemini.md": "Gemini"}.get(low, os.path.basename(filename))
+        label = {"claude.md": "Claude Code", "agents.md": "AGENTS.md", "gemini.md": "Gemini", "memory.md": "Hermes"}.get(low, os.path.basename(filename))
         return parse_instructions(text, "import", label)
     return []
 
@@ -176,34 +179,136 @@ def scan_local():
     oc = os.path.join(HOME, ".config", "opencode")
     items += parse_instructions(_read(os.path.join(oc, "AGENTS.md")), "opencode", "OpenCode")
     items += parse_mcp_json(_json(os.path.join(oc, "opencode.json")), "opencode")
+    h = os.path.join(HOME, ".hermes")
+    items += parse_instructions(_read(os.path.join(h, "memories", "MEMORY.md")), "hermes", "Hermes")
+    items += _skill_tree(os.path.join(h, "skills"), "hermes")
+    try:
+        import yaml
+        hcfg = yaml.safe_load(strip_block(_read(os.path.join(h, "config.yaml")) or "", TOML_START, TOML_END)) or {}
+        items += [norm_mcp(n, c, "hermes") for n, c in (hcfg.get("mcp_servers") or {}).items() if isinstance(c, dict)]
+    except Exception:
+        pass
+    o = os.path.join(HOME, ".openclaw")
+    items += parse_instructions(_read(os.path.join(o, "workspace", "AGENTS.md")), "openclaw", "OpenClaw")
+    items += _skill_tree(os.path.join(o, "skills"), "openclaw")
+    items += [norm_mcp(n, c, "openclaw") for n, c in (((_json(os.path.join(o, "openclaw.json")) or {}).get("mcp") or {}).get("servers") or {}).items() if isinstance(c, dict)]
     return items
 
 
+def _skill_tree(base, source, depth=2):
+    """Finds */SKILL.md (also category/name/SKILL.md) excluding skills AgentOS wrote itself."""
+    found = []
+    if not os.path.isdir(base):
+        return found
+    for d, dirs, files in os.walk(base):
+        rel = os.path.relpath(d, base)
+        if rel.count(os.sep) >= depth or os.path.basename(d).startswith("agentos-"):
+            dirs[:] = []
+            continue
+        if "SKILL.md" in files and rel != ".":
+            found.append(parse_skill(_read(os.path.join(d, "SKILL.md")), os.path.basename(d), source))
+    return found
+
+
 # ---------- shared-brain export (write into every CLI's global config) ----------
-def _backup(path):
-    if os.path.exists(path) and not os.path.exists(path + ".agentos.bak"):
-        shutil.copy2(path, path + ".agentos.bak")
+SNAP_DIR = os.path.join(HOME, ".agentos", "snapshots")
 
 
-def _write(path, text):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    _backup(path)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(text)
+class Plan:
+    """Records every file change. dry=True previews without touching disk; otherwise writes and keeps originals for undo."""
+
+    def __init__(self, dry=False):
+        self.dry, self.touched, self.changes = dry, {}, {}
+
+    def note(self, agent, key, name):
+        lst = self.changes.setdefault(agent, {}).setdefault(key, [])
+        if name not in lst:
+            lst.append(name)
+
+    def write(self, path, text):
+        old = _read(path)
+        if old == text:
+            return False
+        if path not in self.touched:
+            self.touched[path] = old
+        if not self.dry:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if old is not None and not os.path.exists(path + ".agentos.bak"):
+                shutil.copy2(path, path + ".agentos.bak")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        return True
+
+    def save_snapshot(self):
+        if self.dry or not self.touched:
+            return ""
+        sid = time.strftime("%Y%m%d-%H%M%S")
+        d = os.path.join(SNAP_DIR, sid)
+        os.makedirs(d, exist_ok=True)
+        manifest = {}
+        for i, (path, old) in enumerate(self.touched.items()):
+            manifest[path] = {"existed": old is not None, "file": f"{i}.orig"}
+            if old is not None:
+                with open(os.path.join(d, f"{i}.orig"), "w", encoding="utf-8") as fh:
+                    fh.write(old)
+        with open(os.path.join(d, "manifest.json"), "w") as fh:
+            json.dump(manifest, fh, indent=2)
+        return sid
 
 
-def upsert_block(path, body, start=MARK_START, end=MARK_END):
+def undo_last():
+    """Restores every file touched by the most recent push (new files are removed)."""
+    if not os.path.isdir(SNAP_DIR):
+        return "", 0
+    snaps = sorted(x for x in os.listdir(SNAP_DIR) if not x.endswith(".undone"))
+    if not snaps:
+        return "", 0
+    sid = snaps[-1]
+    d = os.path.join(SNAP_DIR, sid)
+    manifest = _json(os.path.join(d, "manifest.json")) or {}
+    for path, m in manifest.items():
+        if m["existed"]:
+            shutil.copy2(os.path.join(d, m["file"]), path)
+        elif os.path.exists(path):
+            os.remove(path)
+            parent = os.path.dirname(path)
+            if os.path.basename(parent).startswith("agentos-") and not os.listdir(parent):
+                os.rmdir(parent)
+    os.rename(d, d + ".undone")
+    return sid, len(manifest)
+
+
+def upsert_block(plan, path, body, start=MARK_START, end=MARK_END):
     old = strip_block(_read(path) or "", start, end).rstrip()
-    _write(path, (old + "\n\n" if old else "") + f"{start}\n{body}\n{end}\n")
+    return plan.write(path, (old + "\n\n" if old else "") + f"{start}\n{body}\n{end}\n")
 
 
-def merge_json(path, key, servers):
-    data = _json(path) or {}
-    data[key] = {**(data.get(key) or {}), **servers}
-    _write(path, json.dumps(data, indent=2))
+def merge_mcp(plan, agent, path, keys, servers, loader=None):
+    """Merges MCP servers into a JSON config at the nested key path; never clobbers a file it can't parse."""
+    text = _read(path)
+    try:
+        data = (loader or json.loads)(text) if text else {}
+    except Exception:
+        plan.note(agent, "skipped", f"{os.path.basename(path)} (couldn't parse — add MCP servers manually)")
+        return
+    node = data
+    for k in keys[:-1]:
+        node = node.setdefault(k, {})
+    cur = node.get(keys[-1]) or {}
+    for n, c in servers.items():
+        if n not in cur:
+            plan.note(agent, "mcp_add", n)
+        elif cur[n] != c:
+            plan.note(agent, "mcp_update", n)
+    node[keys[-1]] = {**cur, **servers}
+    plan.write(path, json.dumps(data, indent=2))
 
 
 def _mcp_for(target, cfg):
+    return {k: v for k, v in _mcp_raw(target, cfg).items() if v not in ({}, [], None)}
+
+
+def _mcp_raw(target, cfg):
     url, headers = cfg.get("url"), cfg.get("headers") or {}
     if target == "claude":
         return {"type": cfg.get("transport", "http"), "url": url, "headers": headers} if url else {"type": "stdio", "command": cfg["command"], "args": cfg.get("args", []), "env": cfg.get("env", {})}
@@ -211,10 +316,12 @@ def _mcp_for(target, cfg):
         return {"httpUrl": url, "headers": headers} if url else {"command": cfg["command"], "args": cfg.get("args", []), "env": cfg.get("env", {})}
     if target == "opencode":
         return {"type": "remote", "url": url, "headers": headers, "enabled": True} if url else {"type": "local", "command": [cfg["command"], *cfg.get("args", [])], "environment": cfg.get("env", {}), "enabled": True}
+    if target == "openclaw":
+        return {"url": url, "transport": cfg.get("transport", "sse"), "headers": headers} if url else {"command": cfg["command"], "args": cfg.get("args", []), "transport": "stdio", "env": cfg.get("env", {})}
     return {"url": url, "headers": headers} if url else {"command": cfg["command"], "args": cfg.get("args", []), "env": cfg.get("env", {})}
 
 
-def _md(bundle, vendor, with_skills):
+def _md(bundle, vendor, with_skills, limit=None):
     mem = [m["content"] for m in bundle.get("memory", []) if m.get("source") != vendor]
     out = ["# Shared team context from AgentOS (edit it in the dashboard)"]
     if mem:
@@ -225,36 +332,81 @@ def _md(bundle, vendor, with_skills):
         for s in bundle.get("skills", []):
             if s.get("source") != vendor:
                 out += ["", f"## Skill: {s['name']}", s["content"]]
-    return "\n".join(out)
+    text = "\n".join(out)
+    return text[:limit] if limit else text
 
 
 def _slug(name):
     return "".join(ch if ch.isalnum() else "-" for ch in name.lower()).strip("-")[:50] or "skill"
 
 
-def export_global(bundle):
-    """Writes the merged Shared Brain into the native global config of every CLI found on this machine (backups: *.agentos.bak)."""
+def write_skills(plan, agent, base, bundle, vendor):
+    for s in bundle.get("skills", []):
+        if s.get("source") == vendor or s["name"].startswith("/"):
+            continue
+        slug = f"agentos-{_slug(s['name'])}"
+        path = os.path.join(base, slug, "SKILL.md")
+        existed = os.path.exists(path)
+        if plan.write(path, f"---\nname: {slug}\ndescription: {s['name']} (shared via AgentOS)\n---\n\n{s['content']}\n"):
+            plan.note(agent, "skills_update" if existed else "skills_add", s["name"])
+
+
+def _memory_note(plan, agent, changed, bundle, vendor):
+    n = len([m for m in bundle.get("memory", []) if m.get("source") != vendor])
+    if changed and n:
+        plan.note(agent, "memory", f"{n} shared memory item(s)")
+
+
+def _hermes_mcp(plan, agent, path, servers):
+    text = _read(path) or ""
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    if yaml:
+        try:
+            data = yaml.safe_load(text) or {}
+        except Exception:
+            return plan.note(agent, "skipped", "config.yaml (couldn't parse)")
+        cur = data.get("mcp_servers") or {}
+        for n, c in servers.items():
+            plan.note(agent, "mcp_add" if n not in cur else "mcp_update" if cur[n] != c else "mcp_same", n)
+        data["mcp_servers"] = {**cur, **servers}
+        return plan.write(path, yaml.safe_dump(data, sort_keys=False))
+    body = strip_block(text, TOML_START, TOML_END)
+    if any(ln.startswith("mcp_servers:") for ln in body.splitlines()):
+        return plan.note(agent, "skipped", "config.yaml already has mcp_servers — pip install pyyaml to merge")
+    for n in servers:
+        plan.note(agent, "mcp_add", n)
+    block = "mcp_servers:\n" + "\n".join(f"  {json.dumps(n)}: {json.dumps(c)}" for n, c in servers.items())
+    plan.write(path, body.rstrip() + ("\n\n" if body.strip() else "") + f"{TOML_START}\n{block}\n{TOML_END}\n")
+
+
+def export_global(bundle, dry=False):
+    """Writes the merged Shared Brain into the native global config of every CLI found on this machine.
+    Returns (agents written, plan). dry=True only previews."""
+    plan = Plan(dry)
     mcp = {n: c for n, c in (bundle.get("mcp") or {}).items() if c.get("url") or c.get("command")}
     written = []
     has = lambda exe, d: shutil.which(exe) or os.path.isdir(os.path.join(HOME, d))  # noqa: E731
     if has("claude", ".claude"):
         c = os.path.join(HOME, ".claude")
-        upsert_block(os.path.join(c, "CLAUDE.md"), _md(bundle, "claude_code", False))
-        for s in bundle.get("skills", []):
-            if s.get("source") != "claude_code" and not s["name"].startswith("/"):
-                _write(os.path.join(c, "skills", f"agentos-{_slug(s['name'])}", "SKILL.md"),
-                       f"---\nname: agentos-{_slug(s['name'])}\ndescription: {s['name']} (shared via AgentOS)\n---\n\n{s['content']}\n")
-        merge_json(os.path.join(HOME, ".claude.json"), "mcpServers", {n: _mcp_for("claude", c2) for n, c2 in mcp.items()})
+        _memory_note(plan, "Claude Code", upsert_block(plan, os.path.join(c, "CLAUDE.md"), _md(bundle, "claude_code", False)), bundle, "claude_code")
+        write_skills(plan, "Claude Code", os.path.join(c, "skills"), bundle, "claude_code")
+        merge_mcp(plan, "Claude Code", os.path.join(HOME, ".claude.json"), ["mcpServers"], {n: _mcp_for("claude", c2) for n, c2 in mcp.items()})
         written.append("Claude Code")
     if has("codex", ".codex"):
-        upsert_block(os.path.join(HOME, ".codex", "AGENTS.md"), _md(bundle, "codex", True))
+        _memory_note(plan, "Codex", upsert_block(plan, os.path.join(HOME, ".codex", "AGENTS.md"), _md(bundle, "codex", True)), bundle, "codex")
         path = os.path.join(HOME, ".codex", "config.toml")
         old = strip_block(_read(path) or "", TOML_START, TOML_END).rstrip()
         existing = {i["name"] for i in parse_codex_toml(old)}  # never duplicate a table the user already defined
+        ours = {i["name"] for i in parse_codex_toml(_read(path) or "")} - existing
         lines = []
         for n, c2 in mcp.items():
             if n in existing:
                 continue
+            if n not in ours:
+                plan.note("Codex", "mcp_add", n)
             lines.append(f"[mcp_servers.{json.dumps(n)}]")
             if c2.get("url"):
                 lines.append(f"url = {json.dumps(c2['url'])}")
@@ -263,21 +415,40 @@ def export_global(bundle):
                 if c2.get("env"):
                     lines.append("env = { " + ", ".join(f"{json.dumps(k)} = {json.dumps(str(v))}" for k, v in c2["env"].items()) + " }")
             lines.append("")
-        _write(path, (old + "\n\n" if old else "") + f"{TOML_START}\n" + "\n".join(lines) + f"\n{TOML_END}\n")
+        plan.write(path, (old + "\n\n" if old else "") + f"{TOML_START}\n" + "\n".join(lines) + f"\n{TOML_END}\n")
         written.append("Codex")
     if has("cursor-agent", ".cursor"):
-        merge_json(os.path.join(HOME, ".cursor", "mcp.json"), "mcpServers", {n: _mcp_for("cursor", c2) for n, c2 in mcp.items()})
+        merge_mcp(plan, "Cursor", os.path.join(HOME, ".cursor", "mcp.json"), ["mcpServers"], {n: _mcp_for("cursor", c2) for n, c2 in mcp.items()})
         written.append("Cursor")
     if has("gemini", ".gemini"):
-        upsert_block(os.path.join(HOME, ".gemini", "GEMINI.md"), _md(bundle, "antigravity", True))
-        merge_json(os.path.join(HOME, ".gemini", "settings.json"), "mcpServers", {n: _mcp_for("gemini", c2) for n, c2 in mcp.items()})
+        _memory_note(plan, "Gemini / Antigravity", upsert_block(plan, os.path.join(HOME, ".gemini", "GEMINI.md"), _md(bundle, "antigravity", True)), bundle, "antigravity")
+        merge_mcp(plan, "Gemini / Antigravity", os.path.join(HOME, ".gemini", "settings.json"), ["mcpServers"], {n: _mcp_for("gemini", c2) for n, c2 in mcp.items()})
         written.append("Gemini / Antigravity")
     if has("opencode", os.path.join(".config", "opencode")):
         oc = os.path.join(HOME, ".config", "opencode")
-        upsert_block(os.path.join(oc, "AGENTS.md"), _md(bundle, "opencode", True))
-        merge_json(os.path.join(oc, "opencode.json"), "mcp", {n: _mcp_for("opencode", c2) for n, c2 in mcp.items()})
+        _memory_note(plan, "OpenCode", upsert_block(plan, os.path.join(oc, "AGENTS.md"), _md(bundle, "opencode", True)), bundle, "opencode")
+        merge_mcp(plan, "OpenCode", os.path.join(oc, "opencode.json"), ["mcp"], {n: _mcp_for("opencode", c2) for n, c2 in mcp.items()})
         written.append("OpenCode")
-    return written
+    if has("hermes", ".hermes"):
+        h = os.path.join(HOME, ".hermes")
+        # Hermes caps MEMORY.md at ~800 tokens, so only memory goes there; skills get their own SKILL.md files
+        _memory_note(plan, "Hermes Agent", upsert_block(plan, os.path.join(h, "memories", "MEMORY.md"), _md({"memory": bundle.get("memory", [])}, "hermes", False, 2800)), bundle, "hermes")
+        write_skills(plan, "Hermes Agent", os.path.join(h, "skills"), bundle, "hermes")
+        if mcp:
+            _hermes_mcp(plan, "Hermes Agent", os.path.join(h, "config.yaml"), {n: _mcp_for("hermes", c2) for n, c2 in mcp.items()})
+        written.append("Hermes Agent")
+    if has("openclaw", ".openclaw"):
+        o = os.path.join(HOME, ".openclaw")
+        _memory_note(plan, "OpenClaw", upsert_block(plan, os.path.join(o, "workspace", "AGENTS.md"), _md(bundle, "openclaw", False)), bundle, "openclaw")
+        write_skills(plan, "OpenClaw", os.path.join(o, "skills"), bundle, "openclaw")
+        if mcp:
+            merge_mcp(plan, "OpenClaw", os.path.join(o, "openclaw.json"), ["mcp", "servers"], {n: _mcp_for("openclaw", c2) for n, c2 in mcp.items()})
+        written.append("OpenClaw")
+    for agent in plan.changes.values():
+        agent.pop("mcp_same", None)
+    plan.changes = {k: v for k, v in plan.changes.items() if v}
+    return written, plan
+
 
 
 def post(server, path, body):
@@ -412,44 +583,82 @@ def main():
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--no-sync-back", action="store_true", help="don't upload files changed by agents")
     ap.add_argument("--no-import", action="store_true", help="don't read local agent configs into the Shared Brain")
+    ap.add_argument("--no-watch", action="store_true", help="don't live-watch local agent configs for changes")
     ap.add_argument("--auto-sync", action="store_true", help="every 15 min: import local configs and push the Shared Brain to all CLIs")
     a = ap.parse_args()
     clis = detect()
     print(f"[agentos] detected CLIs: {[c['vendor'] for c in clis] or 'none'}; workdir={a.workdir}")
     last_hb, last_auto = 0, 0
 
-    def do_import():
+    def brain_sig():
+        try:
+            return hashlib.sha1(json.dumps(scan_local(), sort_keys=True, default=str).encode()).hexdigest()
+        except Exception:
+            return ""
+
+    def do_import(propagate=False):
         items = scan_local()
-        r = post(a.server, "/connector/import", {"token": a.token, "items": items})
+        r = post(a.server, "/connector/import", {"token": a.token, "items": items, "propagate": propagate})
         print(f"[agentos] shared brain import: {r.get('added', 0)} added, {r.get('updated', 0)} updated from {len(items)} local items")
+        return r.get("added", 0) + r.get("updated", 0)
 
     def do_export():
         bundle = post(a.server, "/connector/export", {"token": a.token}).get("bundle") or {}
-        written = export_global(bundle)
-        post(a.server, "/connector/exported", {"token": a.token, "written": written})
-        print(f"[agentos] shared brain pushed to: {', '.join(written) or 'no CLIs found'}")
+        written, plan = export_global(bundle)
+        sid = plan.save_snapshot()
+        post(a.server, "/connector/exported", {"token": a.token, "written": written, "snapshot": sid, "changes": plan.changes})
+        print(f"[agentos] shared brain pushed to: {', '.join(written) or 'no CLIs found'}" + (f" (undo point {sid})" if sid else " (already up to date)"))
+
+    def do_preview():
+        bundle = post(a.server, "/connector/export", {"token": a.token, "preview": True}).get("bundle") or {}
+        written, plan = export_global(bundle, dry=True)
+        post(a.server, "/connector/preview", {"token": a.token, "written": written, "changes": plan.changes,
+                                             "files": sorted(plan.touched)})
+
+    def do_undo():
+        sid, n = undo_last()
+        post(a.server, "/connector/undone", {"token": a.token, "snapshot": sid, "restored": n})
+        print(f"[agentos] undo {sid or '(nothing to undo)'}: restored {n} file(s)")
 
     if not a.no_import:
         try:
             do_import()
         except Exception as e:
             print(f"[agentos] import failed: {e}")
+    last_sig, pending_sig, last_watch = brain_sig(), None, time.time()
     while True:
         try:
-            if time.time() - last_hb > 20:
-                hb = post(a.server, "/connector/heartbeat", {"token": a.token, "machine": platform.node(),
+            if time.time() - last_hb > 6:
+                hb = post(a.server, "/connector/heartbeat", {"token": a.token, "machine": platform.node(), "watching": not a.no_watch,
                                                             "clis": [{"vendor": c["vendor"], "models": c["models"]} for c in clis]})
                 last_hb = time.time()
                 auto = a.auto_sync and time.time() - last_auto > 900
                 if hb.get("import") or auto:
                     do_import()
+                if hb.get("preview"):
+                    do_preview()
                 if hb.get("export") or auto:
                     do_export()
+                    last_sig = brain_sig()
+                if hb.get("undo"):
+                    do_undo()
+                    last_sig = brain_sig()
                 if auto:
                     last_auto = time.time()
+            if not a.no_watch and time.time() - last_watch > 3:
+                last_watch = time.time()
+                sig = brain_sig()
+                if sig != last_sig:
+                    if pending_sig == sig:  # unchanged for one more check: the edit has settled
+                        print("[agentos] change detected in a local agent config — syncing")
+                        if do_import(propagate=True):
+                            do_export()
+                        last_sig, pending_sig = brain_sig(), None
+                    else:
+                        pending_sig = sig
             job = post(a.server, "/connector/poll", {"token": a.token}).get("job")
             if not job:
-                time.sleep(4)
+                time.sleep(3)
                 continue
             cli = next((c for c in clis if c["vendor"] == job["vendor"]), None)
             if not cli:

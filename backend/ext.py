@@ -104,7 +104,7 @@ async def resource_bundle(project_id: Optional[str] = None):
 
 
 SOURCE_LABEL = {"claude_code": "Claude Code", "codex": "Codex", "cursor": "Cursor", "antigravity": "Gemini/Antigravity",
-                "opencode": "OpenCode", "import": "uploaded file"}
+                "opencode": "OpenCode", "hermes": "Hermes Agent", "openclaw": "OpenClaw", "import": "uploaded file"}
 
 
 async def upsert_items(items, origin):
@@ -144,6 +144,12 @@ class ConnTok(BaseModel):
     token: str
     items: list = []
     written: list = []
+    propagate: bool = False
+    preview: bool = False
+    snapshot: str = ""
+    changes: dict = {}
+    files: list = []
+    restored: int = 0
 
 
 async def _conn(token):
@@ -161,28 +167,53 @@ async def connector_import(body: ConnTok):
     await db().connectors.update_one({"id": c["id"]}, {"$set": {"import_requested": False,
                                                                "last_import": {"at": iso(), "found": len(body.items), "added": added, "updated": updated, "sources": srcs}}})
     if added or updated:
-        await activity("shared", f"Imported {added} new / {updated} updated item(s) into the Shared Brain from {', '.join(srcs)} on {c.get('machine') or c['name']}")
+        live = "Live sync: " if body.propagate else ""
+        await activity("shared", f"{live}Imported {added} new / {updated} updated item(s) into the Shared Brain from {', '.join(srcs)} on {c.get('machine') or c['name']}")
+        if body.propagate:
+            await db().connectors.update_many({"id": {"$ne": c["id"]}}, {"$set": {"export_requested": True}})
     return {"added": added, "updated": updated}
 
 
 @router.post("/connector/export")
 async def connector_export(body: ConnTok):
     c = await _conn(body.token)
-    await db().connectors.update_one({"id": c["id"]}, {"$set": {"export_requested": False}})
+    if not body.preview:
+        await db().connectors.update_one({"id": c["id"]}, {"$set": {"export_requested": False}})
     return {"bundle": await export_bundle()}
+
+
+@router.post("/connector/preview")
+async def connector_preview(body: ConnTok):
+    c = await _conn(body.token)
+    await db().connectors.update_one({"id": c["id"]}, {"$set": {"preview_requested": False, "last_preview": {
+        "at": iso(), "written": body.written, "changes": body.changes, "files": body.files[:200]}}})
+    return {"ok": True}
+
+
+@router.post("/connector/undone")
+async def connector_undone(body: ConnTok):
+    c = await _conn(body.token)
+    await db().connectors.update_one({"id": c["id"]}, {"$set": {"undo_requested": False, "last_undo": {"at": iso(), "snapshot": body.snapshot, "restored": body.restored}},
+                                                       "$unset": {"last_export.snapshot": ""}})
+    await activity("shared", f"Undid the last Shared Brain push on {c.get('machine') or c['name']} — restored {body.restored} file(s)" if body.snapshot
+                   else f"Nothing to undo on {c.get('machine') or c['name']}")
+    return {"ok": True}
 
 
 @router.post("/connector/exported")
 async def connector_exported(body: ConnTok):
     c = await _conn(body.token)
-    await db().connectors.update_one({"id": c["id"]}, {"$set": {"last_export": {"at": iso(), "written": body.written}}})
+    await db().connectors.update_one({"id": c["id"]}, {"$set": {"last_export": {"at": iso(), "written": body.written, "snapshot": body.snapshot,
+                                                                             "changes": body.changes}}})
     await activity("shared", f"Shared Brain pushed to {', '.join(body.written) or 'no CLIs'} on {c.get('machine') or c['name']}")
     return {"ok": True}
 
 
 class SyncIn(BaseModel):
-    pull: bool = True
-    push: bool = True
+    pull: bool = False
+    push: bool = False
+    preview: bool = False
+    undo: bool = False
     connector_id: Optional[str] = None
 
 
@@ -194,6 +225,11 @@ async def brain_sync(body: SyncIn):
         upd["import_requested"] = True
     if body.push:
         upd["export_requested"] = True
+    if body.preview:
+        upd["preview_requested"] = True
+        upd["last_preview"] = None
+    if body.undo:
+        upd["undo_requested"] = True
     r = await db().connectors.update_many(q, {"$set": upd})
     return {"connectors": r.matched_count}
 

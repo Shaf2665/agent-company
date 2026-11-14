@@ -151,6 +151,7 @@ class HeartbeatIn(BaseModel):
     token: str
     machine: str = ""
     clis: list = []
+    watching: bool = False
 
 
 class PollIn(BaseModel):
@@ -746,10 +747,11 @@ async def conn_by_token(token):
 async def heartbeat(body: HeartbeatIn):
     c = await conn_by_token(body.token)
     first = not c.get("last_seen")
-    await db.connectors.update_one({"id": c["id"]}, {"$set": {"last_seen": iso(), "machine": body.machine, "clis": body.clis, "import_requested": False}})
+    await db.connectors.update_one({"id": c["id"]}, {"$set": {"last_seen": iso(), "machine": body.machine, "clis": body.clis, "watching": body.watching, "import_requested": False}})
     if first:
         await activity("connector", f"Connector \"{c['name']}\" came online from {body.machine} with {len(body.clis)} CLI(s)")
-    return {"ok": True, "import": bool(c.get("import_requested")), "export": bool(c.get("export_requested"))}
+    return {"ok": True, "import": bool(c.get("import_requested")), "export": bool(c.get("export_requested")),
+            "preview": bool(c.get("preview_requested")), "undo": bool(c.get("undo_requested"))}
 
 
 @api.post("/connector/poll")
