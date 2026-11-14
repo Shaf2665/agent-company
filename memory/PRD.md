@@ -50,8 +50,14 @@ Upgrade 2: native Hermes Agent, OpenClaw and other agents; agent collaboration; 
   - Projects have `mode` (`requirements` for projects created in the app, `stages` when the API omits it), `pm_id` and `team_ids`; tasks are assigned only within the team. One owner approval at the end (`requirement_done`), opened after the requirement's pull requests are decided. Staged projects are unchanged and can be switched one way.
   - Live result on Codex: a one-line page change went plan → build → peer review → DONE → approval in 86 seconds and one round. Before the manager was told that a round's tasks run at the same time and that the team works in text only, a first run burned four rounds chasing evidence nobody could produce.
   - Not verified: more than one project running at once; a CEO or manager on a provider other than Codex; long requirements near the round cap with real models.
+- DONE 2026-11-14: Project map (Graphify) for every project
+  - graph.py + graph_build.py: when a project's files change, the orchestrator rebuilds a knowledge graph of its code and documents with Graphify (`graphifyy`, structure only: functions, classes, imports, calls, headings; no model call). Built in a separate process into `AGENTOS_DATA_DIR/graphs/<project>/`.
+  - Prompts: a PROJECT MAP block (one line per file: what it defines, what it uses) plus the content of the three files most related to the task and of files the map cannot describe (HTML, CSS, data). Before, agents got extracts of the four newest files, whatever they were.
+  - Project page Map tab: counts, file list, Rebuild, interactive graph. Endpoints `GET /api/projects/{id}/graph`, `/graph/view`, `POST /graph/rebuild`.
+  - Measured on a 46-file sample: the map was built in about 5 seconds; the shared context grew from about 2,100 to about 3,700 characters, but now contains the files the task is about (it contained none of them before). It is a relevance gain, not a token saving.
+  - guide.md (setup and user guide) and backend/requirements-local.txt (the dependency set that installs outside the Emergent image).
+  - Not verified: the Map tab in a browser (compiles; checked through the API only); projects with thousands of files.
 - P1: auth/multi-user (Emergent-managed) if shared beyond owner
-- P1: per-project knowledge graph (Graphify) to cut prompt size further
 - P1: let `cli` agents work in a real project folder with file edits behind owner approval (today they answer with text only)
 - P2: Hermes, OpenClaw, OpenCode, Aider as local `cli` runtimes once each has a verified read-only mode
 - P2: email notifications for escalations; agent evaluation scoring trends; drag-and-drop Kanban

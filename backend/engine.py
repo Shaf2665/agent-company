@@ -276,7 +276,9 @@ async def choose_agent(role, exclude=(), need_idle=True, team=None):
 async def tick():
     await restore_quotas()
     import loop as req_loop  # imported here: loop.py imports this module
+    import graph
     await req_loop.tick()
+    await graph.tick(db)  # rebuilds the map of projects whose files changed; never calls a model
     if len(running) >= MAX_PARALLEL:
         return
     projects = {p["id"]: p for p in await db.projects.find({"autopilot": True, "status": "active"},
@@ -407,17 +409,29 @@ async def shared_context(project_id, agent=None, query=""):
         visible = [f for f in files if not any(f["folder"].startswith(x) for x in locked)]
         if mine:
             visible.sort(key=lambda f: not any(f["folder"].startswith(x) for x in mine))
-        budget, lines = 3500, []
+        import graph
+        rel = lambda f: f"{f['folder'].strip('/')}/{f['name']}".lstrip("/")  # noqa: E731
+        mapped, related = graph.project_map(project_id, {rel(f) for f in visible}, query)
+        if mapped:
+            # Every file is on the map in one line. Only the files this task needs are shown with their content,
+            # plus the ones the map cannot describe (HTML, CSS, data files).
+            on_map = {n["file"] for n in graph.load(project_id)["nodes"]}
+            parts.append(mapped)
+            visible = [f for f in visible if rel(f) in related] + [f for f in visible if rel(f) not in on_map]
+        budget, lines = (2000 if mapped else 3500), []
         for f in visible[:40]:
             path = f"{f['folder'].rstrip('/')}/{f['name']}"
             snippet = ""
             if f.get("text_preview") and budget > 0:
-                snippet = "\n```\n" + f["text_preview"][:min(900, budget)] + "\n```"
-                budget -= 900
+                size = min(1200 if mapped and rel(f) in related else 900, budget)
+                snippet = "\n```\n" + f["text_preview"][:size] + "\n```"
+                budget -= size
             lines.append(f"- {path} (v{f['version']}, by {f.get('updated_by')}){snippet}")
         if mine:
             parts.append("YOUR ASSIGNED FOLDERS: " + ", ".join(mine))
-        parts.append("SHARED PROJECT FILES:\n" + "\n".join(lines))
+        if lines:
+            parts.append(("FILES FOR THIS TASK (the most related ones, and files the map cannot describe):\n" if mapped else "SHARED PROJECT FILES:\n")
+                         + "\n".join(lines))
     return "\n\n".join(parts)
 
 

@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { useParams, Link } from "react-router-dom";
-import { Plus, Loader2, GitBranch, GitCommit, MessagesSquare, Check, X, Users, Repeat } from "lucide-react";
+import { Plus, Loader2, GitBranch, GitCommit, MessagesSquare, Check, X, Users, Repeat, Network, RefreshCw, ExternalLink } from "lucide-react";
 import { toast } from "sonner";
-import { api, timeAgo, usePoll } from "../lib/api";
+import { api, BASE, timeAgo, usePoll } from "../lib/api";
 import { useStore } from "../lib/store";
 import { Button } from "../components/ui/button";
 import { Switch } from "../components/ui/switch";
@@ -60,6 +60,39 @@ function GateCard({ ap, reload }) {
       <Textarea rows={2} placeholder="Optional feedback" value={note} onChange={(e) => setNote(e.target.value)} className="mt-3 bg-white/[0.03] border-white/10 text-sm" data-testid="gate-note" />
       <div className="flex gap-2 mt-3"><Button onClick={() => decide("approve")} className="bg-emerald-500 hover:bg-emerald-400 text-white" data-testid="gate-approve"><Check className="h-4 w-4 mr-1" />{merge ? "Approve & merge" : "Approve"}</Button><Button variant="ghost" onClick={() => decide("reject")} data-testid="gate-reject"><X className="h-4 w-4 mr-1" />{merge ? "Close PR" : "Request changes"}</Button></div>
     </Card>
+  );
+}
+
+function MapPanel({ pid }) {
+  const [g, reload] = usePoll(`/projects/${pid}/graph`, 5000);
+  if (!g) return <Loader2 className="h-4 w-4 animate-spin text-slate-500" />;
+  const rebuild = async () => { await api.post(`/projects/${pid}/graph/rebuild`); toast.success("Rebuilding the map"); reload(); };
+  const s = g.stats;
+  return (
+    <div className="space-y-4" data-testid="map-panel">
+      <Card className="p-4 flex flex-wrap items-center gap-3">
+        <Network className="h-4 w-4 text-sky-400" />
+        <div className="flex-1 min-w-[200px]">
+          <div className="text-sm text-slate-200">Project map</div>
+          <div className="text-xs text-slate-500 mt-0.5">A knowledge graph of this project's code and documents, rebuilt automatically whenever a file changes. Agents get this map and only the files their task needs, instead of extracts of everything.</div>
+        </div>
+        {s && !s.error && <div className="text-[11px] font-mono text-slate-400" data-testid="map-stats">{s.files} files · {s.nodes} symbols · {s.edges} links · built {timeAgo(s.built_at)}</div>}
+        {g.pending && <span className="text-[11px] font-mono text-sky-300 flex items-center gap-1"><Loader2 className="h-3 w-3 animate-spin" />updating</span>}
+        {g.has_view && <a href={`${BASE}/api/projects/${pid}/graph/view`} target="_blank" rel="noreferrer"><Button size="sm" variant="secondary" data-testid="map-open-btn"><ExternalLink className="h-3.5 w-3.5 mr-1" />Open graph</Button></a>}
+        <Button size="sm" variant="ghost" onClick={rebuild} data-testid="map-rebuild-btn"><RefreshCw className="h-3.5 w-3.5 mr-1" />Rebuild</Button>
+      </Card>
+      {s?.error && <p className="text-sm text-rose-300" data-testid="map-error">The map could not be built: {s.error}</p>}
+      {!g.files.length ? <Empty icon={Network} title="Nothing on the map yet" text="The map fills in by itself as agents write code and documents for this project. HTML, CSS and data files are not mapped; agents still see those directly." /> : (
+        <Card className="divide-y divide-white/5">
+          {g.files.map((f) => (
+            <div key={f.path} className="px-4 py-2.5" data-testid="map-file">
+              <div className="text-sm font-mono text-slate-200">{f.path}</div>
+              <div className="text-xs text-slate-500 mt-0.5 break-words">{f.symbols.length ? f.symbols.join(" · ") : "no named symbols"}</div>
+            </div>
+          ))}
+        </Card>
+      )}
+    </div>
   );
 }
 
@@ -166,7 +199,7 @@ export default function ProjectDetail() {
       <Tabs defaultValue="tasks" className="mt-8">
         <TabsList className="bg-white/[0.03] border border-white/5">
           <TabsTrigger value="tasks" data-testid="tab-tasks">Tasks</TabsTrigger><TabsTrigger value="docs" data-testid="tab-docs">Deliverables ({p.docs.length})</TabsTrigger>
-          <TabsTrigger value="git" data-testid="tab-git">Git</TabsTrigger><TabsTrigger value="activity" data-testid="tab-activity">Activity</TabsTrigger>
+          <TabsTrigger value="map" data-testid="tab-map">Map</TabsTrigger><TabsTrigger value="git" data-testid="tab-git">Git</TabsTrigger><TabsTrigger value="activity" data-testid="tab-activity">Activity</TabsTrigger>
         </TabsList>
         <TabsContent value="tasks" className="mt-4">
           <div className="flex justify-end mb-3"><Button size="sm" variant="secondary" onClick={() => setAdd({ title: "", description: "", role: "developer", priority: 2 })} data-testid="add-task-btn"><Plus className="h-4 w-4 mr-1" />Add task</Button></div>
@@ -193,6 +226,7 @@ export default function ProjectDetail() {
             </details>
           ))}
         </TabsContent>
+        <TabsContent value="map" className="mt-4"><MapPanel pid={id} /></TabsContent>
         <TabsContent value="git" className="mt-4"><GitPanel pid={id} repo={p.repo_url} autoPr={p.auto_pr} onSave={(repo_url) => patch({ repo_url })} onToggle={(auto_pr) => patch({ auto_pr })} /></TabsContent>
         <TabsContent value="activity" className="mt-4"><Card className="p-4"><ActivityFeed items={act} byId={byId} /></Card></TabsContent>
       </Tabs>

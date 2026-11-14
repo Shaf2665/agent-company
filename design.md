@@ -42,6 +42,7 @@ Connector (single-file Python, stdlib only) on user machines / VMs
 | `shots.py` | Headless Chromium (Playwright) screenshots: shared browser, lazy install, private-host request guard, `capture_for()` attaches desktop+mobile JPEGs to agent prompts and saves them to `/screenshots` |
 | `browser.py` | Agent Browser: SSRF-guarded page proxy (same-origin for inspection), project-drive page serving, page snapshots for agent vision, owner→agent UI change requests |
 | `loop.py` | The requirement loop: owner → CEO → project manager → team. Requirement states, the manager's planning call, round completion, the final approval. Driven from `engine.tick`, database checks only |
+| `graph.py`, `graph_build.py` | Project map: materialises a project's text files, runs Graphify in a separate process (structure only, no model), renders the map and picks the files related to a task |
 | `memory.py` | Team memory: local embeddings, in-process vector index over `resources`, hybrid meaning + keyword search, personal-fact parsing. The only code that reads or writes embeddings |
 | `cli.py` | Subscription CLIs on this machine (`runtime: "cli"`): detection, each vendor's read-only command, output and usage-limit parsing. Pure module, no database |
 | `connector_agent.py` | Downloadable runner: CLI execution, file sync-back, Shared Brain import/export, live watch, preview, undo |
@@ -180,6 +181,7 @@ Summary style: lead with the outcome in one or two sentences, add a few bullets 
 | Add an LLM provider preset | `catalog.py` PROVIDER_PRESETS (OpenAI-compatible base URL) |
 | Add a lifecycle stage | `catalog.py` SDLC/ADLC (key, name, role, plain `explain`) |
 | Add an agent protocol keyword | Parse it in `engine.finalize`/`collaborate` and document it in `work_system()`. A keyword that must not reach reviews, chat or planning (like `RECALL:`) is explained in `build_prompt`'s work-mode text instead |
+| Change what files a prompt gets | `graph.render_map` (map text and related files; budget constants at the top of `graph.py`) and the file block in `engine.shared_context` |
 | Change what memory a prompt gets | `engine.relevant_memory` (budget constants `MEM_PINNED`, `MEM_RELEVANT`, `MEM_CHARS`); search itself lives in `memory.search` |
 | Change how a manager plans | The prompt in `loop._plan` (it must keep telling the manager that a round's tasks run in parallel and that the team works in text only; without that, live runs spent rounds chasing evidence) and the reply parser `loop.parse_plan` |
 | Add an approval type | Create it in `engine`, handle it in `server.decide`, add an icon and labels in `Approvals.jsx` `TYPE` |

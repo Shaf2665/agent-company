@@ -106,4 +106,5 @@ async def save_file(db, project_id, folder, name, data, ctype, by, message=None,
                                  "message": message or f"{'Update' if prev else 'Add'} {folder.rstrip('/')}/{name}",
                                  "files": [{"path": f"{folder.rstrip('/')}/{name}", "version": version, "change": "modified" if prev else "added"}],
                                  "created_at": iso()})
+    await db.projects.update_one({"id": project_id}, {"$set": {"graph_dirty": True}})  # the project map is rebuilt in the background
     return fid, version

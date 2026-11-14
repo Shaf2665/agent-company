@@ -4,10 +4,11 @@ from typing import Optional, List
 
 import httpx
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Query
-from fastapi.responses import Response
+from fastapi.responses import Response, FileResponse
 from pydantic import BaseModel
 
 import engine
+import graph
 import memory
 import storage
 from engine import iso, uid, activity, post_message
@@ -401,6 +402,42 @@ async def delete_file(fid: str):
                                        "message": f"Delete {f['folder'].rstrip('/')}/{f['name']}",
                                        "files": [{"path": f"{f['folder'].rstrip('/')}/{f['name']}", "version": f["version"], "change": "deleted"}],
                                        "created_at": iso()})
+        await db().projects.update_one({"id": f["project_id"]}, {"$set": {"graph_dirty": True}})
+    return {"ok": True}
+
+
+# ---------- project map (knowledge graph) ----------
+@router.get("/projects/{pid}/graph")
+async def project_graph(pid: str):
+    """What the map knows: counts, and each file with what it defines. The same text agents get is in `preview`."""
+    p = await db().projects.find_one({"id": pid}, {"_id": 0, "graph": 1, "graph_dirty": 1})
+    if p is None:
+        raise HTTPException(404, "Project not found")
+    data = graph.load(pid) or {"nodes": []}
+    files = {}
+    for n in data["nodes"]:
+        if n["file"]:
+            files.setdefault(n["file"], [])
+            if not n["is_file"]:
+                files[n["file"]].append(n["label"])
+    text, _ = graph.render_map(data, None, "") if data["nodes"] else ("", [])
+    return {"stats": p.get("graph"), "pending": bool(p.get("graph_dirty")), "files": [{"path": k, "symbols": v[:40]} for k, v in sorted(files.items())],
+            "preview": text, "has_view": (graph.root(pid) / "out" / "graph.html").exists()}
+
+
+@router.get("/projects/{pid}/graph/view")
+async def project_graph_view(pid: str):
+    html = graph.root(pid) / "out" / "graph.html"
+    if not html.exists():
+        raise HTTPException(404, "No graph has been built for this project yet")
+    return FileResponse(html, media_type="text/html")
+
+
+@router.post("/projects/{pid}/graph/rebuild")
+async def project_graph_rebuild(pid: str):
+    r = await db().projects.update_one({"id": pid}, {"$set": {"graph_dirty": True}})
+    if not r.matched_count:
+        raise HTTPException(404, "Project not found")
     return {"ok": True}
 
 
