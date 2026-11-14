@@ -60,7 +60,7 @@ export default function Board() {
                       <div className="flex items-center justify-between mt-3">
                         <RoleTag role={t.role} />
                         <div className="flex items-center gap-1.5">
-                          {t.pr_number && <span className="text-[10px] text-emerald-300" title="Pull request opened">PR #{t.pr_number}</span>}
+                          {t.pr_number && <span className="text-[10px] text-emerald-300" title={`Pull request ${t.pr_state || "open"}`}>PR #{t.pr_number}{t.pr_state === "merged" ? " ✓" : ""}</span>}
                           {t.handoffs > 0 && <span className="text-[10px] text-violet-300" title="Handed off between agents">↻{t.handoffs}</span>}
                           {t.status === "in_review" && <span className="text-[10px] text-amber-300">reviewing</span>}
                           {a && <AgentAvatar agent={a} size={20} />}

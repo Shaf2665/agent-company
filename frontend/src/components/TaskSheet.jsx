@@ -59,7 +59,7 @@ export default function TaskSheet({ taskId, onClose, onChange }) {
             {t.output && (
               <div className="mt-5 p-3 rounded-lg bg-white/[0.02] border border-white/5 flex items-center gap-3" data-testid="task-pr-section">
                 <GitPullRequest className="h-4 w-4 text-emerald-400 shrink-0" />
-                {t.pr_url ? <a href={t.pr_url} target="_blank" rel="noreferrer" className="text-sm text-emerald-300 hover:underline truncate" data-testid="task-pr-link">PR #{t.pr_number} · {t.pr_branch}</a>
+                {t.pr_url ? <a href={t.pr_url} target="_blank" rel="noreferrer" className="text-sm text-emerald-300 hover:underline truncate" data-testid="task-pr-link">PR #{t.pr_number} · {t.pr_state || "open"}</a>
                   : <span className="text-xs text-slate-400 flex-1">{t.pr_error || "No pull request yet. Approved coding tasks open one automatically."}</span>}
                 {!t.pr_url && <Button size="sm" variant="secondary" disabled={prBusy} onClick={openPr} className="ml-auto shrink-0" data-testid="task-open-pr-btn">{prBusy ? "Opening…" : "Open PR"}</Button>}
               </div>

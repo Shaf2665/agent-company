@@ -636,6 +636,21 @@ async def decide(apid: str, body: DecideIn):
     if not ap:
         raise HTTPException(404, "Approval not found or already decided")
     approved = body.decision == "approve"
+    if ap["type"] == "merge":
+        task = await db.tasks.find_one({"id": ap["task_id"]}, P) or {}
+        proj = await db.projects.find_one({"id": ap["project_id"]}, {"_id": 0, "repo_url": 1}) or {}
+        try:
+            if approved:
+                sha = await github.merge_pr(proj.get("repo_url"), ap["pr_number"], task.get("title", "AgentOS change"), task.get("pr_branch"))
+                await db.tasks.update_one({"id": ap["task_id"]}, {"$set": {"pr_state": "merged", "merge_sha": sha}})
+            else:
+                await github.close_pr(proj.get("repo_url"), ap["pr_number"], f"Closed by the owner via AgentOS. {body.note}".strip())
+                await db.tasks.update_one({"id": ap["task_id"]}, {"$set": {"pr_state": "closed"}})
+        except Exception as e:
+            raise HTTPException(400, str(e)[:250])
+        if not approved and body.note:
+            await engine.create_task(ap["project_id"], task.get("stage_key", "development"), f"Rework after closed PR: {task.get('title', '')[:100]}",
+                                     f"The owner closed PR #{ap['pr_number']}. Feedback: {body.note}", task.get("role", "developer"), 3, "owner")
     await db.approvals.update_one({"id": apid}, {"$set": {"status": "approved" if approved else "rejected", "note": body.note, "decided_at": iso()}})
     p = await db.projects.find_one({"id": ap["project_id"]}, P)
     ch = await project_channel(ap["project_id"])
@@ -653,7 +668,9 @@ async def decide(apid: str, body: DecideIn):
                                                           "$push": {"checkpoints": {"at": iso(), "kind": "owner", "by": "Owner",
                                                                                     "text": f"Owner decision ({'approved' if approved else 'declined'}): {body.note or 'no extra notes'}. Do not escalate again; proceed."}}})
     await post_message(ch, "user", "owner", f"{'Approved' if approved else 'Declined'}: {ap['title']}" + (f" — {body.note}" if body.note else ""))
-    await activity("decision", f"Owner {'approved' if approved else 'declined'}: {ap['title']}", None, ap["project_id"])
+    if ap["type"] == "merge":
+        await post_message(ch, "system", None, f"PR #{ap['pr_number']} {'merged into the default branch' if approved else 'closed'}.")
+    await activity("decision", f"Owner {'merged' if approved and ap['type'] == 'merge' else 'approved' if approved else 'declined'}: {ap['title']}", None, ap["project_id"])
     return {"ok": True}
 
 

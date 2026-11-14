@@ -33,6 +33,37 @@ def extract_files(output, fallback_path):
     return files
 
 
+def _ctx(repo_url):
+    tok, repo = token(), parse_repo(repo_url)
+    if not tok or not repo:
+        raise RuntimeError("GitHub token or repository missing")
+    headers = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    return f"{API}/repos/{repo[0]}/{repo[1]}", headers
+
+
+async def merge_pr(repo_url, number, title, branch=None):
+    base, headers = _ctx(repo_url)
+    async with httpx.AsyncClient(timeout=30, headers=headers) as h:
+        r = await h.put(f"{base}/pulls/{number}/merge", json={"merge_method": "squash", "commit_title": f"{title} (#{number})"})
+        if r.status_code == 405:
+            raise RuntimeError(f"GitHub can't merge yet: {r.json().get('message', 'not mergeable')} — resolve conflicts or failing checks, then try again")
+        if r.status_code != 200:
+            raise RuntimeError(f"Merge failed ({r.status_code}): {r.text[:150]}")
+        if branch:
+            await h.delete(f"{base}/git/refs/heads/{branch}")
+        return r.json().get("sha", "")[:7]
+
+
+async def close_pr(repo_url, number, comment):
+    base, headers = _ctx(repo_url)
+    async with httpx.AsyncClient(timeout=30, headers=headers) as h:
+        if comment:
+            await h.post(f"{base}/issues/{number}/comments", json={"body": comment})
+        r = await h.patch(f"{base}/pulls/{number}", json={"state": "closed"})
+        if r.status_code != 200:
+            raise RuntimeError(f"Close failed ({r.status_code}): {r.text[:150]}")
+
+
 async def create_pr(repo_url, branch, title, body, files):
     """Creates a branch from the default branch, commits files and opens a pull request. Returns PR url."""
     tok = token()

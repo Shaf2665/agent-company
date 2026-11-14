@@ -434,7 +434,13 @@ async def open_pr(task_id, auto=False):
         if not auto:
             raise
         return None
-    await db.tasks.update_one({"id": task_id}, {"$set": {"pr_url": url, "pr_number": num, "pr_branch": branch, "pr_error": None}})
+    await db.tasks.update_one({"id": task_id}, {"$set": {"pr_url": url, "pr_number": num, "pr_branch": branch, "pr_error": None, "pr_state": "open"}})
+    if not await db.approvals.find_one({"type": "merge", "task_id": task_id, "status": "pending"}):
+        await db.approvals.insert_one({"id": uid(), "type": "merge", "project_id": p["id"], "task_id": task_id,
+                                       "title": f"Merge PR #{num}: {task['title'][:80]}",
+                                       "detail": f"{author['name']} opened this pull request on `{branch}` after {reviewer.get('name', 'peer')} approved the work. "
+                                                 f"Files: {', '.join(list(files)[:8])}. Approve to squash-merge it into the default branch.",
+                                       "pr_url": url, "pr_number": num, "requested_by": task.get("author_id"), "status": "pending", "created_at": iso()})
     await post_message(ch, "agent", task.get("author_id"), f"Opened PR #{num} for **{task['title']}** on branch `{branch}`: {url}")
     await activity("git", f"{author['name']} opened PR #{num} for \"{task['title']}\"", task.get("author_id"), p["id"])
     return url
