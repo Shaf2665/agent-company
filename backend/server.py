@@ -1126,7 +1126,7 @@ async def connector_result(body: ResultIn):
     else:
         failing = await db.tasks.find_one({"id": job["task_id"]}, {"_id": 0, "requirement_id": 1, "checkpoints": 1}) or {}
         errors = sum(c["kind"] == "error" for c in failing.get("checkpoints", [])) + 1
-        gave_up = failing.get("requirement_id") and errors >= 3  # same rule as for agents the backend runs itself
+        gave_up = errors >= 3  # same rule as for agents the backend runs itself
         await db.tasks.update_one({"id": job["task_id"]}, {"$set": {"status": "failed" if gave_up else "review" if job["mode"] == "review" else "backlog", "assignee_id": None},
                                                            "$push": {"checkpoints": {"at": iso(), "kind": "error", "by": agent["name"], "text": body.output[:500]}}})
     return {"ok": True}

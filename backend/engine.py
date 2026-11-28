@@ -543,11 +543,12 @@ async def execute(task_id, agent_id, mode):
     except Exception as e:
         log.exception("task failed")
         errors = sum(c["kind"] == "error" for c in task.get("checkpoints", [])) + 1
-        # in the requirement loop a task that keeps failing is given up on, so its round can end and the manager can react
-        back = "failed" if task.get("requirement_id") and errors >= 3 else "review" if mode == "review" else "backlog"
+        # a task that keeps failing is given up on instead of burning quota every few seconds (and its round can end)
+        back = "failed" if errors >= 3 else "review" if mode == "review" else "backlog"
         await db.tasks.update_one({"id": task_id}, {"$set": {"status": back, "assignee_id": None},
                                                      "$push": {"checkpoints": {"at": iso(), "kind": "error", "by": agent["name"], "text": str(e)[:300]}}})
-        await activity("error", f"{agent['name']} hit an error on \"{task['title']}\": {str(e)[:120]}", agent_id, project["id"])
+        await activity("error", f"{agent['name']} hit an error on \"{task['title']}\": {str(e)[:120]}"
+                       + (" Gave up after 3 errors: change the task and move it back to the backlog to retry." if back == "failed" else ""), agent_id, project["id"])
     finally:
         if agent.get("runtime") != "connector":
             await asyncio.shield(release(task_id, agent_id))  # a stop arriving right now must not leave the slot taken
@@ -833,14 +834,22 @@ async def create_task(pid, stage_key, title, description, role, priority=2, crea
     return doc
 
 
-async def loop():
+async def recover():
+    """At startup: work that was running when AgentOS stopped goes back to the queue, with a note saying why.
+    Jobs on connector machines keep running there and report back."""
     for t in await db.tasks.find({"status": {"$in": ["in_progress", "in_review"]}}, {"_id": 0}).to_list(500):
-        a = await db.agents.find_one({"id": t.get("assignee_id")}, {"_id": 0, "runtime": 1})
+        a = await db.agents.find_one({"id": t.get("assignee_id")}, {"_id": 0, "runtime": 1, "name": 1})
         if a and a.get("runtime") == "connector":
             running.add(t["id"])
             continue
-        await db.tasks.update_one({"id": t["id"]}, {"$set": {"status": "review" if t["status"] == "in_review" else "backlog", "assignee_id": None}})
+        await db.tasks.update_one({"id": t["id"]}, {"$set": {"status": "review" if t["status"] == "in_review" else "backlog", "assignee_id": None},
+                                                    "$push": {"checkpoints": {"at": iso(), "kind": "handoff", "by": "Orchestrator",
+                                                                              "text": f"AgentOS restarted while {(a or {}).get('name', 'an agent')} was working on this. It went back to the queue."}}})
     await db.agents.update_many({"status": "working", "runtime": {"$ne": "connector"}}, {"$set": {"status": "idle", "current_task_id": None}})
+
+
+async def loop():
+    await recover()
     while True:
         try:
             await tick()

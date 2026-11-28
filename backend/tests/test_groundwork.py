@@ -92,3 +92,33 @@ def test_stop_before_the_agent_starts(monkeypatch, tmp_path):
         assert "t1" not in w.engine.running and t["status"] == "backlog" and kinds(t)[-1] == "stopped"
         assert await w.db.agents.count_documents({"status": "working"}) == 0
     run(body, monkeypatch, tmp_path)
+
+
+# ---------- Task 3: retry cap everywhere, restart recovery with a trace ----------
+def test_staged_task_fails_after_three_errors(monkeypatch, tmp_path):
+    async def body(w):
+        await w.db.projects.insert_one({"id": "p2", "name": "Staged", "description": "", "lifecycle": "sdlc", "stage_index": 0, "docs": [],
+                                        "status": "active", "autopilot": True, "mode": "stages"})
+        w.fail_titles.add("Broken")
+        await add_task(w, "t1", "Broken", project="p2")
+
+        async def failed():
+            return (await task(w, "t1"))["status"] == "failed"
+        assert await w.settle(failed, turns=120)
+        assert kinds(await task(w, "t1")).count("error") == 3
+    run(body, monkeypatch, tmp_path)
+
+
+def test_recover_requeues_with_a_checkpoint(monkeypatch, tmp_path):
+    async def body(w):
+        await w.db.agents.update_one({"id": "dev"}, {"$set": {"status": "working", "current_task_id": "t1"}})
+        await w.db.agents.update_one({"id": "zed"}, {"$set": {"runtime": "connector", "status": "working", "current_task_id": "t2"}})
+        await add_task(w, "t1", "Local", status="in_progress", assignee_id="dev")
+        await add_task(w, "t2", "Remote", status="in_progress", assignee_id="zed")
+        await w.engine.recover()
+        t1, t2 = await task(w, "t1"), await task(w, "t2")
+        assert t1["status"] == "backlog" and t1["assignee_id"] is None
+        assert kinds(t1)[-1] == "handoff" and "restarted" in t1["checkpoints"][-1]["text"]
+        assert (await w.db.agents.find_one({"id": "dev"}))["status"] == "idle"
+        assert t2["status"] == "in_progress" and "t2" in w.engine.running
+    run(body, monkeypatch, tmp_path)
