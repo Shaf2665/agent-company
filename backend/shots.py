@@ -11,7 +11,7 @@ import auth
 
 log = logging.getLogger("agentos.shots")
 DEVICES = {"desktop": (1280, 800, False), "mobile": (390, 844, True)}
-INTERNAL = "http://127.0.0.1:8001/api/browser/project/"
+INTERNAL = "http://127.0.0.1:8001/api/browser/p/"  # project previews, by their keyed address (see browser.preview_base)
 _state = {"pw": None, "browser": None, "installing": False}
 _lock = asyncio.Lock()
 
@@ -74,9 +74,7 @@ async def screenshot(url, device="desktop", full_page=False):
     try:
         async def guard(route):
             u = route.request.url
-            if u.startswith(INTERNAL):  # only AgentOS's own address gets the key: never sent to other hosts
-                await route.continue_(headers={**route.request.headers, auth.INTERNAL_HEADER: auth.INTERNAL_TOKEN})
-            elif not _private_host(urlparse(u).hostname):
+            if u.startswith(INTERNAL) or not _private_host(urlparse(u).hostname):
                 await route.continue_()
             else:
                 await route.abort()
@@ -93,7 +91,7 @@ async def screenshot(url, device="desktop", full_page=False):
 
 
 def drive_url(pid, path):
-    return f"{INTERNAL}{pid}/{path.lstrip('/')}"
+    return f"{INTERNAL}{auth.shared().preview_key(pid)}/{pid}/{path.lstrip('/')}"
 
 
 async def capture_for(db, task, project, urls, storage, uid, iso, by):

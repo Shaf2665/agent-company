@@ -152,6 +152,30 @@ def test_remote_url_modes(tmp_path, monkeypatch):
     assert install.remote_url() == "https://vps.tail1234.ts.net"
 
 
+def test_remote_off_keeps_password_while_still_reachable(tmp_path, monkeypatch):
+    _password_home(tmp_path, monkeypatch, env="long-enough-password")
+    monkeypatch.setattr(install, "REMOTE_FILE", tmp_path / "remote.json")
+    install.set_password(interactive=False)
+    install.write_remote("tailscale")
+    monkeypatch.setattr(install, "YES", True)                     # unattended: would remove the password by default
+    monkeypatch.setattr(install, "kill", lambda *a: False)
+    monkeypatch.setattr(install, "privileged", lambda *a, **k: False)
+    monkeypatch.setattr(install, "run", lambda *a, **k: False)    # 'tailscale serve off' refused
+    monkeypatch.setattr(install, "tailscale_serving", lambda: True)
+    install.remote_off()
+    assert (tmp_path / "auth.json").exists()                     # still reachable over the tailnet: the password stays
+    monkeypatch.setattr(install, "tailscale_serving", lambda: False)
+    install.write_remote("tailscale")
+    install.remote_off()
+    assert not (tmp_path / "auth.json").exists()
+
+
+def test_caddy_failure_does_not_stop_agentos(tmp_path, monkeypatch):
+    monkeypatch.setattr(install, "CADDY", tmp_path / "missing-caddy")
+    monkeypatch.setattr(install, "install_caddy", lambda: False)
+    assert install.ensure_caddy() == "failed"                     # a warning, not a stop: the dashboard still starts
+
+
 def test_files_hash_changes_with_content(tmp_path):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.js").write_text("one")

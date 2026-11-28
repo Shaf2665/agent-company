@@ -16,9 +16,24 @@ const PROJ = `${BASE}/api/browser/project/`;
 
 // With scripts off the page may share the dashboard's origin, so the inspector can read it; with scripts on, the server seals
 // it into an origin of its own when remote access is on (inspect=1 asks for the readable, script-free version).
-function toSrc(target, scripts) {
-  if (target.startsWith("project:")) { const [, pid, ...rest] = target.split(":"); return `${PROJ}${pid}/${rest.join(":")}${scripts ? "" : "?inspect=1"}`; }
+// `base` (from /browser/pages) is the project's keyed preview address, so a sealed page can still load its own css/js/images.
+function toSrc(target, scripts, base) {
+  if (target.startsWith("project:")) {
+    const [, pid, ...rest] = target.split(":");
+    const root = base && base.includes(`/${pid}/`) ? `${BASE}${base}` : `${PROJ}${pid}/`;
+    return `${root}${rest.join(":")}${scripts ? "" : "?inspect=1"}`;
+  }
   return `${BASE}/api/browser/proxy?url=${encodeURIComponent(target)}${scripts ? "" : "&inspect=1"}`;
+}
+
+// A link clicked inside a page -> where to go next: pages of the project stay "project:<pid>:<path>" targets.
+function toTarget(href) {
+  let u;
+  try { u = new URL(href); } catch (e) { return href; }
+  if (u.origin !== new URL(BASE || window.location.origin).origin) return href;
+  const path = decodeURIComponent(u.pathname);
+  const m = path.match(/^\/api\/browser\/(?:project|p\/[^/]+)\/([^/]+)\/(.*)$/);
+  return m ? `project:${m[1]}:${m[2]}` : href;
 }
 
 export default function Browser() {
@@ -81,7 +96,7 @@ export default function Browser() {
       const a = e.target.closest?.("a[href]");
       if (a && !a.getAttribute("href").startsWith("#") && !a.href.startsWith("javascript")) {
         e.preventDefault();
-        go(a.href.startsWith(PROJ) ? `project:${a.href.slice(PROJ.length).replace("/", ":")}` : a.href);
+        go(toTarget(a.href));
       }
     }, true);
   };
@@ -91,7 +106,7 @@ export default function Browser() {
     if (st) st.textContent = customCss;
   }, [customCss]);
   useEffect(() => {
-    const h = (e) => { if (e.data?.type === "aos-nav") go(e.data.url); };
+    const h = (e) => { if (e.data?.type === "aos-nav") go(toTarget(e.data.url)); };
     window.addEventListener("message", h);
     return () => window.removeEventListener("message", h);
   }, [go]);
@@ -153,7 +168,7 @@ export default function Browser() {
             </div>
           ) : (
             <div className="relative mx-auto h-full bg-white rounded-lg overflow-hidden" style={{ width: DEVICES[device][0] }}>
-              <iframe key={`${target}|${scripts}|${reloadKey}`} ref={frame} title="Agent Browser" src={toSrc(target, scripts)} onLoad={onLoad} data-testid="browser-frame"
+              <iframe key={`${target}|${scripts}|${reloadKey}`} ref={frame} title="Agent Browser" src={toSrc(target, scripts, pages?.base)} onLoad={onLoad} data-testid="browser-frame"
                 sandbox={scripts ? "allow-same-origin allow-scripts allow-forms allow-modals allow-popups" : "allow-same-origin allow-forms"} className="w-full h-full border-0" />
               {inspect && box(hover, "border-2 border-sky-400 bg-sky-400/10")}
               {sel && box(sel.rect, "border-2 border-amber-400")}
@@ -161,7 +176,7 @@ export default function Browser() {
           )}
         </div>
         <div className="xl:col-span-4 rounded-xl border border-white/[0.07] bg-[#10141D] overflow-hidden flex flex-col" style={{ height: "calc(100vh - 290px)", minHeight: 480 }} data-testid="inspector-panel">
-          <Inspector sel={sel} onSelect={select} customCss={customCss} setCustomCss={setCustomCss} logs={logs} pid={pid} url={target?.startsWith("project:") ? toSrc(target) : target} />
+          <Inspector sel={sel} onSelect={select} customCss={customCss} setCustomCss={setCustomCss} logs={logs} pid={pid} url={target?.startsWith("project:") ? toSrc(target, true, pages?.base) : target} />
         </div>
       </div>
       <Dialog open={!!shots} onOpenChange={(o) => !o && setShots(null)}>

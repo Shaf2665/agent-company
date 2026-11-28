@@ -13,9 +13,8 @@ import tempfile
 import time
 from collections import deque
 from pathlib import Path
+from urllib.parse import urlparse
 
-INTERNAL_TOKEN = secrets.token_urlsafe(32)  # lets the review screenshots load project previews; lives in memory only
-INTERNAL_HEADER = "x-agentos-internal"
 SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1}
 MIN_PASSWORD = 10
 
@@ -56,7 +55,7 @@ def write_auth(home, pw):
 
 
 class Auth:
-    COOKIE = "aos_session"
+    COOKIE = "__Host-aos_session"  # __Host-: only this exact address can set it (all sslip.io names count as one "site")
     MAX_AGE = 30 * 24 * 3600
     FREE_TRIES = 5            # failures per address before waiting
     BASE_WAIT, MAX_WAIT = 60, 3600
@@ -138,9 +137,22 @@ class Auth:
         if self._rec is None or not value or value.count(".") != 1:
             return False
         expiry, sig = value.split(".")
-        if not expiry.isdigit() or int(expiry) <= (time.time() if now is None else now):
+        if not (expiry.isascii() and expiry.isdigit()) or len(expiry) > 12 or int(expiry) <= (time.time() if now is None else now):
             return False
-        return hmac.compare_digest(sig, self._sign(int(expiry)))
+        return hmac.compare_digest(sig.encode("utf-8", "replace"), self._sign(int(expiry)).encode())
+
+    def preview_key(self, pid):
+        """Part of a project's preview address (/api/browser/p/<key>/<pid>/...). Pages sealed off from the dashboard carry no
+        cookie, so their css/js/images are allowed by this key instead. A new password makes new keys."""
+        self._load()
+        if self._rec is None:
+            return "open"
+        return hmac.new(bytes.fromhex(self._rec["secret"]), f"preview:{pid}".encode(), hashlib.sha256).hexdigest()[:32]
+
+    def valid_preview_key(self, key, pid):
+        if not self.required():
+            return True
+        return self._rec is not None and hmac.compare_digest(key.encode("utf-8", "replace"), self.preview_key(pid).encode())
 
 
 _shared = None
@@ -154,6 +166,7 @@ def shared():
 
 
 LOGIN_ROUTES = ("/api/auth/login", "/api/auth/status", "/api/auth/logout")
+CROSS_SITE = "Requests from other sites are refused"
 
 
 def _header(scope, name):
@@ -163,12 +176,30 @@ def _header(scope, name):
     return ""
 
 
-def _cookie(scope, name):
+def _cookies(scope, name):
+    """Every value sent under `name` (another site may have tossed in extra ones)."""
+    out = []
     for part in _header(scope, b"cookie").split(";"):
         key, _, value = part.strip().partition("=")
         if key == name:
-            return value
-    return ""
+            out.append(value)
+    return out
+
+
+def signed_in(a, scope):
+    return any(a.valid_cookie(v) for v in _cookies(scope, Auth.COOKIE))
+
+
+def cross_site(scope):
+    """True for a request a browser made on behalf of another site. Other *.sslip.io names count as the same "site" for
+    SameSite cookies, so the cookie alone is not enough: the dashboard's own requests are same-origin."""
+    fetch_site = _header(scope, b"sec-fetch-site")
+    if fetch_site:
+        return fetch_site not in ("same-origin", "none")
+    origin = _header(scope, b"origin")
+    if not origin or scope.get("method") in ("GET", "HEAD"):
+        return False  # no browser header at all: scripts, connectors, curl
+    return urlparse(origin).netloc not in (_header(scope, b"host"), _header(scope, b"x-forwarded-host"))
 
 
 def allowed(a, scope):
@@ -178,14 +209,17 @@ def allowed(a, scope):
         return None
     if a.locked():
         return None if path == "/api/auth/status" else "AgentOS has no usable password. Run: agentos password"
+    parts = path.split("/")  # /api/browser/p/<key>/<pid>/<file...>
+    if path.startswith("/api/browser/p/") and len(parts) > 6 and scope.get("method") in ("GET", "HEAD") \
+            and a.valid_preview_key(parts[4], parts[5]):
+        return None  # a project preview: sealed pages and the review screenshots load it with the key in the address
+    if cross_site(scope):
+        return CROSS_SITE
     if path in LOGIN_ROUTES:
         return None
     if path.startswith("/api/connector/") and path != "/api/connector/script":
         return None  # connector machines prove themselves with their own token on every call
-    if scope.get("method") == "GET" and path.startswith("/api/browser/project/") and \
-            hmac.compare_digest(_header(scope, INTERNAL_HEADER.encode()), INTERNAL_TOKEN):
-        return None  # the review screenshots, made by this backend
-    if a.valid_cookie(_cookie(scope, Auth.COOKIE)):
+    if signed_in(a, scope):
         return None
     return "Sign in required"
 
@@ -204,7 +238,7 @@ class AuthMiddleware:
         if scope["type"] == "websocket":
             return await send({"type": "websocket.close", "code": 4401})
         body = json.dumps({"detail": reason}).encode()
-        await send({"type": "http.response.start", "status": 401,
+        await send({"type": "http.response.start", "status": 403 if reason == CROSS_SITE else 401,
                     "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
         await send({"type": "http.response.body", "body": body})
 
@@ -264,16 +298,17 @@ def routes(a):
     @r.get("/status")
     async def status(request: Request):
         required = a.required()
-        return {"required": required, "signed_in": required and a.valid_cookie(request.cookies.get(Auth.COOKIE))}
+        return {"required": required, "signed_in": required and signed_in(a, request.scope)}
 
     return r
 
 
 def client_ip(scope):
-    """The caller's address. Behind Caddy or Tailscale (which connect from this machine) it is the forwarded one."""
+    """The caller's address. Behind a proxy on this machine it is the last forwarded one: proxies append the address they
+    saw, so earlier entries are whatever the client sent."""
     peer = (scope.get("client") or ("", 0))[0]
     if peer in ("127.0.0.1", "::1"):
         for name, value in scope.get("headers") or []:
             if name == b"x-forwarded-for" and value:
-                return value.decode("latin-1").split(",")[0].strip()
+                return value.decode("latin-1").split(",")[-1].strip()
     return peer

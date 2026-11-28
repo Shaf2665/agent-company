@@ -122,6 +122,7 @@ def make(tmp_path, monkeypatch, ip="127.0.0.1", with_browser=False):
     for path in ("/api/", "/api/agents", "/api/connector/script", "/"):
         app.add_api_route(path, lambda: {"ok": True}, methods=["GET"])
     app.add_api_route("/api/connector/poll", lambda: {"ok": True}, methods=["POST"])
+    app.add_api_route("/api/things", lambda: {"ok": True}, methods=["POST"])
     if with_browser:
         import browser
         app.include_router(browser.router)
@@ -183,8 +184,9 @@ def test_forwarded_for_only_from_loopback(tmp_path, monkeypatch):
     a2, c2 = make(tmp_path / "b", monkeypatch, ip="127.0.0.1")
     auth.write_auth(tmp_path / "b", GOOD)
     for _ in range(5):
-        c2.post("/api/auth/login", json={"password": "nope"}, headers={"X-Forwarded-For": "1.1.1.1"})
-    assert a2.check_password(GOOD, "1.1.1.1")[0] is False   # behind Caddy: the forwarded address is the caller
+        c2.post("/api/auth/login", json={"password": "nope"}, headers={"X-Forwarded-For": "6.6.6.6, 1.1.1.1"})
+    assert a2.check_password(GOOD, "1.1.1.1")[0] is False   # behind a proxy: the address the proxy appended is the caller
+    assert a2.check_password(GOOD, "6.6.6.6") == (True, 0)  # the leftmost value is whatever the client typed
 
 
 def test_password_set_without_restart(tmp_path, monkeypatch):
@@ -211,13 +213,88 @@ def test_unreadable_auth_file_refuses_api(tmp_path, monkeypatch):
     assert c.get("/api/").status_code == 200
 
 
-def test_internal_token_scope(tmp_path, monkeypatch):
+def _signed_in(c):
+    c.post("/api/auth/login", json={"password": GOOD})
+    value = c.cookies.get(auth.Auth.COOKIE)
+    c.cookies.clear()
+    return value
+
+
+def test_cookie_name_is_host_prefixed(tmp_path, monkeypatch):
     _, c = make(tmp_path, monkeypatch)
     auth.write_auth(tmp_path, GOOD)
-    h = {auth.INTERNAL_HEADER: auth.INTERNAL_TOKEN}
-    assert c.get("/api/browser/project/x/index.html", headers=h).status_code == 200
-    assert c.get("/api/agents", headers=h).status_code == 401
-    assert c.get("/api/browser/project/x/index.html", headers={auth.INTERNAL_HEADER: "guess"}).status_code == 401
+    r = c.post("/api/auth/login", json={"password": GOOD})
+    assert r.headers["set-cookie"].startswith("__Host-aos_session=")   # no other sslip.io site can set or overwrite it
+
+
+def test_cross_site_requests_refused(tmp_path, monkeypatch):
+    _, c = make(tmp_path, monkeypatch)
+    auth.write_auth(tmp_path, GOOD)
+    cookie = {"Cookie": f"{auth.Auth.COOKIE}={_signed_in(c)}"}
+    assert c.post("/api/things", headers={**cookie, "Sec-Fetch-Site": "same-origin"}).status_code == 200
+    assert c.post("/api/things", headers={**cookie, "Sec-Fetch-Site": "same-site"}).status_code == 403   # another *.sslip.io page
+    assert c.get("/api/agents", headers={**cookie, "Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert c.post("/api/things", headers={**cookie, "Origin": "https://evil.sslip.io"}).status_code == 403   # older browsers
+    assert c.post("/api/things", headers={**cookie, "Origin": "https://testserver"}).status_code == 200
+    assert c.post("/api/things", headers={**cookie, "Origin": "https://agents.example.com", "X-Forwarded-Host": "agents.example.com"}).status_code == 200
+    assert c.post("/api/things", headers=cookie).status_code == 200   # no browser headers: scripts and connectors
+
+
+def test_tossed_or_malformed_cookies(tmp_path, monkeypatch):
+    _, c = make(tmp_path, monkeypatch)
+    auth.write_auth(tmp_path, GOOD)
+    good = _signed_in(c)
+    name = auth.Auth.COOKIE
+    assert c.get("/api/agents", headers={"Cookie": f"{name}=junk; {name}={good}"}).status_code == 200
+    for bad in ("².x", "1.é", "9" * 400 + ".abc", ".", "x.y.z"):
+        assert c.get("/api/agents", headers={"Cookie": f"{name}={bad}".encode("utf-8")}).status_code == 401, bad
+    assert c.get("/api/auth/status", headers={"Cookie": f"{name}={good}; {name}=junk"}).json()["signed_in"] is True
+
+
+def test_preview_key_route(tmp_path, monkeypatch):
+    import browser
+    import storage
+
+    class Files:
+        async def find_one(self, *args, **kwargs):
+            return {"storage_path": "p", "content_type": "text/css"}
+
+    class Db:
+        files = Files()
+
+    async def get_object(path):
+        return b"body{}", "text/css"
+
+    monkeypatch.setattr(browser, "db", lambda: Db())
+    monkeypatch.setattr(storage, "get_object", get_object)
+    a, c = make(tmp_path, monkeypatch, with_browser=True)
+    assert c.get("/api/browser/p/anything/p1/app.css").status_code == 200   # no password: open, as before
+    auth.write_auth(tmp_path, GOOD)
+    key = a.preview_key("p1")
+    sealed = {"Sec-Fetch-Site": "cross-site"}   # what a sealed page's own requests look like
+    r = c.get(f"/api/browser/p/{key}/p1/app.css", headers=sealed)
+    assert r.status_code == 200 and r.headers["access-control-allow-origin"] == "*"
+    refused = (401, 403)
+    assert c.get(f"/api/browser/p/{key}/p2/app.css", headers=sealed).status_code in refused    # the key is per project
+    assert c.get("/api/browser/p/guess/p1/app.css", headers=sealed).status_code in refused
+    assert c.get("/api/browser/p/guess/p1/app.css").status_code == 401
+    assert c.post(f"/api/browser/p/{key}/p1/app.css", headers=sealed).status_code in refused
+    auth.write_auth(tmp_path, GOOD)
+    assert c.get(f"/api/browser/p/{key}/p1/app.css", headers=sealed).status_code in refused    # a new password makes new keys
+
+
+def test_screenshots_use_the_preview_key(tmp_path, monkeypatch):
+    import shots
+    a = auth.Auth(tmp_path)
+    monkeypatch.setattr(auth, "_shared", a)
+    auth.write_auth(tmp_path, GOOD)
+    assert shots.drive_url("p1", "/index.html") == f"http://127.0.0.1:8001/api/browser/p/{a.preview_key('p1')}/p1/index.html"
+    assert shots.drive_url("p1", "x.html").startswith(shots.INTERNAL)
+
+
+def test_inspect_mode_allows_no_forms():
+    import browser
+    assert "allow-forms" not in browser.SANDBOX_INSPECT and "allow-scripts" not in browser.SANDBOX_INSPECT
 
 
 def test_docs_off_when_password_set(tmp_path):

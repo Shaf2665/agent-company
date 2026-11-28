@@ -582,9 +582,11 @@ def caddy_env():
 
 
 def ensure_caddy():
-    """Starts Caddy in front of AgentOS for the domain in remote.json (or reloads it when it already runs)."""
+    """Starts Caddy in front of AgentOS for the domain in remote.json (or reloads it when it already runs). A failure is a
+    warning: AgentOS itself still starts, for this machine and for connectors."""
     if not CADDY.exists() and not install_caddy():
-        fail("Caddy could not be installed, so HTTPS is not available. Run: agentos remote off")
+        say("   Warning: Caddy could not be installed, so HTTPS for other devices is not available. Run: agentos remote off")
+        return "failed"
     conf = CADDY_HOME / "Caddyfile"
     conf.write_text(caddyfile(read_remote().get("host", "")), encoding="utf-8")
     pid = read_text(RUN / "caddy.pid")
@@ -593,8 +595,13 @@ def ensure_caddy():
         return "running"
     proc = detached([str(CADDY), "run", "--config", str(conf), "--adapter", "caddyfile"], "caddy.log", env=caddy_env())
     remember("caddy", proc)
-    if not wait_for(lambda: listening(443) or proc.poll() is not None, 30) or proc.poll() is not None:
-        fail(f"Caddy (HTTPS) did not start. See {LOGS / 'caddy.log'}: ports 80 and 443 must be free and allowed.")
+    wait_for(lambda: listening(443) or proc.poll() is not None, 30)
+    time.sleep(2)  # another program may already hold port 443: Caddy then exits right away
+    if proc.poll() is not None or not listening(443):
+        (RUN / "caddy.pid").unlink(missing_ok=True)
+        say(f"   Warning: Caddy (HTTPS) did not start, so other devices cannot reach AgentOS. See {LOGS / 'caddy.log'}:"
+            " ports 80 and 443 must be free and allowed.")
+        return "failed"
     return "started"
 
 
@@ -682,17 +689,30 @@ def remote_on(target, interactive):
         say("   The first visit can take a minute while the certificate is issued.")
 
 
+def tailscale_serving():
+    """True while `tailscale serve` still forwards to AgentOS."""
+    try:
+        out = subprocess.run(["tailscale", "serve", "status"], capture_output=True, text=True, timeout=15)
+        return f"127.0.0.1:{PORT}" in out.stdout or f"localhost:{PORT}" in out.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def remote_off():
     step("Remote access")
     mode = read_remote()["mode"]
     kill("caddy", "caddy")
-    if mode == "tailscale":
-        run(["tailscale", "serve", "--https=443", "off"], quiet=True)
+    if mode == "tailscale" and not run(["tailscale", "serve", "--https=443", "off"], quiet=True) and not WIN:
+        privileged(["tailscale", "serve", "--https=443", "off"], "tailscale serve needs permission to stop", sys.stdin.isatty() and not YES)
     write_remote("off")
-    if AUTH_FILE.exists() and ask("Also remove the password? AgentOS will then only be reachable from this computer", True):
+    # the password goes only once nothing outside can reach AgentOS any more
+    still_open = (mode == "domain" and listening(443) and (RUN / "caddy.pid").exists()) or (mode == "tailscale" and tailscale_serving())
+    if still_open:
+        say("   AgentOS can still be reached from other devices, so the password was kept. Stop that first, then run this again.")
+    elif AUTH_FILE.exists() and ask("Also remove the password? AgentOS will then only be reachable from this computer", True):
         AUTH_FILE.unlink()
         say("   Password removed.")
-    say("   Remote access is off.")
+    say("   Remote access is off." if not still_open else "   Remote access is switched off in AgentOS's settings.")
 
 
 # ---------- installation ----------

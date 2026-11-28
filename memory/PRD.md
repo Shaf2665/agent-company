@@ -69,7 +69,12 @@ Upgrade 2: native Hermes Agent, OpenClaw and other agents; agent collaboration; 
 - DONE 2026-11-28: Remote access (run AgentOS on a VPS, open it from anywhere). Design: docs/superpowers/specs/2026-11-28-remote-access-design.md
   - `agentos remote on|off` and `agentos password`. Targets: a domain (Caddy downloaded from GitHub releases, SHA-512 checked, free certificates), a public IP (as `a-b-c-d.sslip.io`), `tailscale` (`tailscale serve`), or `proxy` (the owner's own nginx/Cloudflare). Unattended: `--yes --remote <target>` with `AGENTOS_PASSWORD`; it refuses without a password.
   - backend/auth.py (standard library only): scrypt password hash in ~/.agentos/auth.json and an HMAC-signed 30-day cookie (HttpOnly, Secure, SameSite=Strict). Throttling: 5 free tries per address, then 1 min doubling to 1 h, plus a global 100 failures per hour. A raw ASGI middleware protects every /api route while a password exists, with no 127.0.0.1 exception. Public: /api/, /api/auth/*, and the token-checked /api/connector/* (not /api/connector/script).
-  - While a password is set: CORS is off, /docs and /openapi.json are off, file downloads carry `CSP: sandbox`, and Agent Browser pages carry a CSP sandbox, so scripts and the dashboard's origin are never granted together (Inspect works with scripts off). Review screenshots use an in-memory token that opens only /api/browser/project/*.
+  - While a password is set:
+    - CORS is off, and /docs and /openapi.json are off;
+    - cross-site browser requests get 403 (Sec-Fetch-Site / Origin): sslip.io names all count as one "site", so SameSite alone is not enough;
+    - the cookie is `__Host-aos_session`;
+    - file downloads carry `CSP: sandbox`, and Agent Browser pages carry a CSP sandbox, so scripts and the dashboard's origin are never granted together (Inspect works with scripts off, and allows no forms);
+    - project previews use a keyed address (`/api/browser/p/<hmac key>/<pid>/…`), so sealed pages and the review screenshots load their css/js and module scripts.
   - Dashboard: sign-in page, 401 → sign-in, Settings → Sign out, Browser switches made exclusive in remote mode.
   - Linux: autostart plus `loginctl enable-linger` so it survives a reboot; setcap for ports 80/443; ufw rule. Windows: starts at login (documented).
   - Also: a failed package download is retried once during install.
