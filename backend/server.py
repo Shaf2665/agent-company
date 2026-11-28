@@ -29,7 +29,6 @@ import github  # noqa: E402
 import storage as store  # noqa: E402
 from engine import iso, uid, now, parse, activity, post_message, project_channel  # noqa: E402
 from catalog import MODELS, VENDORS, ROLES, SDLC, ADLC, CLI_DEFAULT_MODELS, stages_for  # noqa: E402
-from emergentintegrations.llm.chat import UserMessage, TextDelta, StreamDone  # noqa: E402
 
 client = AsyncIOMotorClient(os.environ['MONGO_URL'])
 db = client[os.environ['DB_NAME']]
@@ -766,12 +765,9 @@ async def send_message(cid: str, body: SendIn):
                 buf.append(full)
                 yield sse({"type": "delta", "text": full})
             else:
-                async for ev in engine.chat_client(agent.get("model"), system, uid()).stream_message(UserMessage(text=prompt)):
-                    if isinstance(ev, TextDelta):
-                        buf.append(ev.content)
-                        yield sse({"type": "delta", "text": ev.content})
-                    elif isinstance(ev, StreamDone):
-                        break
+                async for piece in engine.stream_builtin(agent.get("model"), system, prompt):
+                    buf.append(piece)
+                    yield sse({"type": "delta", "text": piece})
         except Exception as e:
             buf.append(f"(I couldn't respond: {str(e)[:120]})")
         text = "".join(buf).strip()
@@ -1127,6 +1123,23 @@ from ext import router as ext_router  # noqa: E402
 app.include_router(ext_router)
 from browser import router as browser_router  # noqa: E402
 app.include_router(browser_router)
+
+# The dashboard, when it has been built (agentos install does this): served by this same process on the same port.
+DASHBOARD = ROOT_DIR.parent / "frontend" / "build"
+if (DASHBOARD / "index.html").exists():
+    from fastapi.responses import FileResponse
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/static", StaticFiles(directory=DASHBOARD / "static"), name="static")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    async def dashboard(path: str):
+        if path.startswith("api/") or path == "api":
+            raise HTTPException(404, "Not found")
+        f = (DASHBOARD / path).resolve()
+        if path and f.is_file() and str(f).startswith(str(DASHBOARD.resolve())):
+            return FileResponse(f)
+        # every dashboard route is handled by the page itself; never cached, so an update shows up on the next load
+        return FileResponse(DASHBOARD / "index.html", headers={"Cache-Control": "no-cache"})
 app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
                    allow_methods=["*"], allow_headers=["*"])
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')

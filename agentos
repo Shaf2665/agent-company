@@ -1,0 +1,3 @@
+#!/bin/sh
+# AgentOS command: ./agentos install | start | stop | status | update | autostart on|off
+exec python3 "$(dirname "$0")/install.py" "$@"

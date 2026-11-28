@@ -1,7 +1,9 @@
 # What the backend needs to run on your own machine (Windows, macOS or Linux, Python 3.11+).
 # requirements.txt is the full freeze from the Emergent cloud image and does not resolve outside it.
 #
-#   pip install -r requirements-local.txt --extra-index-url https://d33sy5i8bnduwe.cloudfront.net/simple/
+#   pip install -r requirements-local.txt
+#
+# The built-in Emergent models are optional: see requirements-emergent.txt.
 #
 fastapi==0.110.1
 uvicorn[standard]
@@ -11,9 +13,8 @@ httpx
 requests
 pydantic
 python-multipart
-emergentintegrations==0.2.2
 fastembed==0.9.1
-graphifyy
+graphifyy==0.9.108
 pytest
 pytest-xdist
 ruff

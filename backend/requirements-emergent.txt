@@ -1,0 +1,5 @@
+# Optional: the built-in Emergent models (needs EMERGENT_LLM_KEY in backend/.env). Installed by: agentos install --with-emergent
+#
+#   pip install -r requirements-emergent.txt --extra-index-url https://d33sy5i8bnduwe.cloudfront.net/simple/
+#
+emergentintegrations==0.2.2

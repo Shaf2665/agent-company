@@ -1,0 +1,4 @@
+# Line endings the launchers need on every checkout
+*.sh text eol=lf
+agentos text eol=lf
+*.cmd text eol=crlf

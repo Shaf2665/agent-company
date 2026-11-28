@@ -1,7 +1,9 @@
 import axios from "axios";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-export const BASE = process.env.REACT_APP_BACKEND_URL;
+// Empty when the backend serves the dashboard itself (the normal install builds with REACT_APP_SAME_ORIGIN): requests go to /api
+// on the same origin. The development server sets REACT_APP_BACKEND_URL to the backend instead.
+export const BASE = process.env.REACT_APP_SAME_ORIGIN ? "" : process.env.REACT_APP_BACKEND_URL || "";
 export const api = axios.create({ baseURL: `${BASE}/api` });
 
 export function usePoll(path, ms = 4000) {

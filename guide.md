@@ -2,13 +2,13 @@
 
 This guide gets the app running on your own computer and walks you through every feature in the order you would use it. Commands are for Windows PowerShell; on macOS and Linux use `source .venv/bin/activate` where the guide says `.venv\Scripts\activate`, and forward slashes in paths.
 
-**In a hurry?** Start Docker Desktop, run `python install.py`, answer `y`, then go to section 4.
+**In a hurry?** Install and sign in to one coding agent, run the one-line installer from section 2, then go to section 4.
 
 | Section | What it covers |
 |---|---|
 | 1 | What you need installed |
-| 2 | Setup in one step (and by hand) |
-| 3 | Starting the app each time |
+| 2 | Installing (one line on Windows or Linux) |
+| 3 | Starting and stopping |
 | 4 | First run: the wizard |
 | 5 | Using every feature |
 | 6 | A ten-minute test |
@@ -20,14 +20,7 @@ This guide gets the app running on your own computer and walks you through every
 
 ## 1. What you need
 
-| Need | Why | Check |
-|---|---|---|
-| Python 3.11 or newer | Runs the backend | `python --version` |
-| Node.js 18 or newer | Runs the dashboard | `node --version` |
-| Docker Desktop | Runs the MongoDB database | `docker --version` |
-| One coding agent, installed and signed in | Your CEO thinks with it | see below |
-
-Supported coding agents. Install any one, then sign in once in a terminal:
+Only **one coding agent, installed and signed in**: your CEO thinks with it. The installer takes care of everything else (Python, Node.js, Git and the database).
 
 | Agent | Command to check | Sign in |
 |---|---|---|
@@ -39,51 +32,45 @@ Supported coding agents. Install any one, then sign in once in a terminal:
 
 On Windows, Cursor's CLI does not start while **Smart App Control** is on.
 
+Supported systems: Windows 10 and 11, and Linux with apt, dnf or pacman. Tested on Windows 11, Ubuntu 24.04 and Rocky Linux 9. On Arch and other systems without an official MongoDB build, start MongoDB yourself or use Docker (see Troubleshooting).
+
 ---
 
-## 2. Setup in one step
+## 2. Install
 
-From the project folder, run:
+### 2.1 One line
 
+**Windows**: open PowerShell (Start menu → type "PowerShell") and paste:
 ```powershell
-python install.py
+irm https://raw.githubusercontent.com/Shaf2665/agent-company/main/scripts/bootstrap.ps1 | iex
 ```
 
-It checks your computer, starts the database, installs the backend and dashboard packages, creates the two settings files, and then asks **"Open the dashboard now?"**. Answer `y` (or just press Enter) and it starts everything and opens your browser. Answer `n` to stop there.
-
-| Command | What it does |
-|---|---|
-| `python install.py` | Set everything up, then ask whether to open the dashboard |
-| `python install.py --start` | Start the app (use this every time after the first) |
-| `python install.py --check` | Only report what is installed; change nothing |
-| `python install.py --no-env` | Set up, but leave the two settings files to you |
-
-- It is safe to run again: it never overwrites an existing `.env` file and only installs what is missing.
-- If something is missing (for example Docker is not running), it stops and tells you what to do.
-- While the app runs, keep that window open. Press `Ctrl+C` in it to stop the backend and the dashboard. The database keeps running in Docker; stop it with `docker stop agentos-mongo`.
-
-If the script worked, skip to section 4. Sections 2.1 to 3 below are the same steps done by hand, for when you want to see or change what happens.
-
-### 2.1 Database
-
-```powershell
-docker run -d --name agentos-mongo -p 27017:27017 mongo:7
+**Linux**: open a terminal and paste:
+```bash
+curl -fsSL https://raw.githubusercontent.com/Shaf2665/agent-company/main/scripts/bootstrap.sh | bash
 ```
 
-On this machine the container already exists, so `docker start agentos-mongo` is enough.
+If you already have a copy of the repository, run `install.cmd` (Windows) or `./install.sh` (Linux) inside it instead.
 
-### 2.2 Backend
+### 2.2 What happens
 
-```powershell
-cd backend
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements-local.txt --extra-index-url https://d33sy5i8bnduwe.cloudfront.net/simple/
-```
+1. **Missing programs.** It lists what is missing (Python, Node.js, Git) and asks once. It installs them with winget on Windows, or with apt, dnf or pacman on Linux. Windows may ask for permission; Linux asks for your password.
+2. **The code** is downloaded into `~/agent-company` (`C:\Users\<you>\agent-company` on Windows). Set `AGENTOS_DIR` first to choose another folder.
+3. **The backend packages** are installed and **the dashboard is built**. This takes a few minutes the first time.
+4. **MongoDB** is downloaded into `~/.agentos/mongodb`: about 30 MB on Windows and 100 MB on Linux. No Docker is needed.
+5. **Questions:**
+   - "Add AgentOS to the Start menu and the desktop?" Press Enter for yes.
+   - "Start AgentOS automatically when you log in?" Press Enter for no.
+   - "Start AgentOS now?" Press Enter for yes.
+6. **Your browser opens** at <http://localhost:8001>. You can close the installer window: AgentOS keeps running in the background.
 
-Use `requirements-local.txt`. The larger `requirements.txt` comes from the Emergent cloud image and does not install on a normal machine.
+It is safe to run again. It never overwrites `backend\.env`, and it skips anything already done, so a second run takes seconds.
 
-Create the file `backend\.env` with these three lines:
+**Built-in Emergent models** (optional): put `EMERGENT_LLM_KEY=...` in `backend\.env`, then run `agentos install --with-emergent`.
+
+### 2.3 Settings file
+
+The installer creates `backend\.env`:
 
 ```env
 MONGO_URL="mongodb://localhost:27017"
@@ -95,50 +82,36 @@ Optional lines:
 
 | Line | Effect |
 |---|---|
-| `EMERGENT_LLM_KEY=...` | Turns on the built-in Emergent models and cloud file storage. Without it, agents run on your coding-agent subscriptions and files are kept in `~/.agentos/files`. |
+| `EMERGENT_LLM_KEY=...` | Turns on the built-in Emergent models (with `--with-emergent`) and cloud file storage. Without it, agents run on your coding-agent subscriptions and files are kept in `~/.agentos/files`. |
 | `GITHUB_TOKEN=...` | Lets agents open pull requests, which you merge from Approvals. |
 | `AGENTOS_CLI_TIMEOUT=600` | Seconds before a slow coding-agent call is stopped. |
 
-### 2.3 Dashboard
+After changing this file, restart AgentOS (`agentos stop`, then `agentos start`).
 
-```powershell
-cd frontend
-corepack yarn install
-```
+### 2.4 By hand
 
-Create the file `frontend\.env` with one line:
-
-```env
-REACT_APP_BACKEND_URL=http://localhost:8001
-```
+To do every step yourself, see `README.md` section 3.
 
 ---
 
-## 3. Start the app (every time)
+## 3. Starting and stopping
 
-The short way: start Docker Desktop, then run `python install.py --start`. The steps by hand:
+Use the **AgentOS shortcut** on the desktop or in the Start menu (the applications menu on Linux). It starts AgentOS in the background and opens your browser. If AgentOS is already running, it just opens the browser.
 
-1. Start Docker Desktop, then the database:
-   ```powershell
-   docker start agentos-mongo
-   ```
-2. In a **new** terminal, start the backend:
-   ```powershell
-   cd backend
-   .venv\Scripts\activate
-   uvicorn server:app --port 8001
-   ```
-3. In a second terminal, start the dashboard:
-   ```powershell
-   cd frontend
-   corepack yarn start
-   ```
+Or use the `agentos` command in the project folder: `agentos.cmd` on Windows, `./agentos` on Linux.
 
-The dashboard opens at <http://localhost:3000>. Keep both terminals open while you use it.
+| Command | What it does |
+|---|---|
+| `agentos start` | Start and open the dashboard. The window stays open; `Ctrl+C` stops it. |
+| `agentos start --background` | Start without a window |
+| `agentos stop` | Stop AgentOS and its database |
+| `agentos status` | Is it running, is start-on-login on, which coding agents were found, where the logs are |
+| `agentos update` | Download the latest version, reinstall and rebuild only what changed, restart if it was running |
+| `agentos autostart on` / `off` | Start AgentOS when you log in (Windows Startup folder; a systemd user service on Linux) |
 
-Open a new terminal for the backend after installing or signing in to a coding agent. An old terminal does not see newly installed programs, and the app would report the agent as "Not found on this machine".
+AgentOS always runs at <http://localhost:8001>. Logs are in `~/.agentos/logs/`.
 
-The first time memory is used, the backend downloads a small search model (about 100 MB). It needs internet once.
+The first time memory is used, the backend downloads a small search model (about 100 MB), so it needs internet once.
 
 ---
 
@@ -277,12 +250,13 @@ Do these in order. Each one names what you should see.
 
   | What | Where |
   |---|---|
-  | Company, agents, projects, tasks, chat, memory | The MongoDB database (the `agentos-mongo` Docker container) |
+  | Company, agents, projects, tasks, chat, memory | The MongoDB database in `~/.agentos/mongodb/data` (or the database you pointed `MONGO_URL` at) |
   | Project files, the memory search model, project maps | `~/.agentos/files` (on Windows: `C:\Users\<you>\.agentos\files`) |
   | The folder coding agents run in | `~/.agentos/workspace` |
-  | Your settings | `backend\.env` and `frontend\.env` |
+  | Your settings | `backend\.env` |
+  | MongoDB program, logs, process files | `~/.agentos/mongodb`, `~/.agentos/logs`, `~/.agentos/run` |
 
-  Removing the Docker container deletes the database. To move the data folders, set `AGENTOS_DATA_DIR` and `AGENTOS_WORKDIR` in `backend\.env`.
+  Deleting `~/.agentos/mongodb/data` deletes the database. To move the data folders, set `AGENTOS_DATA_DIR` and `AGENTOS_WORKDIR` in `backend\.env`.
 - **More detail.** `README.md` lists every feature and setting, including pull requests, custom API providers and running agents on another machine. `design.md` explains how the app is built.
 
 ---
@@ -291,16 +265,21 @@ Do these in order. Each one names what you should see.
 
 | Problem | Fix |
 |---|---|
-| The wizard says an agent is "Not found on this machine" | Install it, sign in, restart the backend from a new terminal, press **Re-check**. |
+| The wizard says an agent is "Not found on this machine" | Install it and sign in, then `agentos stop` and `agentos start`, and press **Re-check**. |
 | **Test connection** fails | Read the message shown: it is the coding agent's own error. Usually you are not signed in, or the model is not on your plan. |
 | The CEO takes very long to answer | Each answer is a full coding-agent run (10 to 60 seconds). Pick a faster model on the CEO's card in AI Team. |
 | A requirement stays "In progress" with no movement | Check the project's **Autopilot** switch is on, and that nobody on the team is resting (AI Team). The requirement card shows a note when it is waiting for something. |
 | Nothing happens after Confirm | The project manager may be resting; the CEO stands in. If both are, work resumes when a limit resets. |
 | "Search is keyword-only" in Memory | The search model could not be downloaded. Connect to the internet and restart the backend. |
-| `install.py` stops with "Docker is installed but not running" | Start Docker Desktop, wait until it says it is running, then run the script again. |
-| `install.py --start` says the app is not installed | Run `python install.py` once first. |
-| The backend does not start: `KeyError: 'MONGO_URL'` | `backend\.env` is missing or in the wrong folder. Run `python install.py` to create it. |
-| `pip install -r requirements.txt` fails | Use `requirements-local.txt`, as in section 2.2. |
+| The installer says winget is not available | Install "App Installer" from the Microsoft Store, or install Python, Node.js and Git yourself, then run it again. |
+| The installer says "Close this window, open a new one" | Windows installed Python but this window cannot see it yet. Do as it says and run the one-liner again. |
+| "MongoDB could not be set up automatically" | Your Linux has no official MongoDB build (for example Arch). Start MongoDB yourself on port 27017, or install Docker and run `agentos install --docker`. |
+| MongoDB does not start on Windows | The installer runs Microsoft's Visual C++ runtime installer when needed. Allow it when Windows asks, then `agentos start`. Details: `~/.agentos/logs/mongod.log`. |
+| "Port 8001 is used by another program" | Close that program, or stop an older copy with `agentos stop`. |
+| `agentos start` says AgentOS is not installed | Run `agentos install` once first. |
+| The shortcut does nothing | Run `agentos start` in the project folder to see the message, and check `~/.agentos/logs/backend.log`. |
+| The backend does not start: `KeyError: 'MONGO_URL'` | `backend\.env` is missing. Run `agentos install` to create it. |
+| `pip install -r requirements.txt` fails | Use `requirements-local.txt` (README section 3). |
 | The dashboard shows a blank page or network errors | `frontend\.env` is missing, or the backend is not running on port 8001. |
 | Port already in use | Another copy is still running. Close the old terminal, or stop the process using the port. |
 

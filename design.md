@@ -48,7 +48,7 @@ Connector (single-file Python, stdlib only) on user machines / VMs
 | `connector_agent.py` | Downloadable runner: CLI execution, file sync-back, Shared Brain import/export, live watch, preview, undo |
 
 ### Frontend files (`/app/frontend/src`)
-- `lib/api.js`: axios instance (`REACT_APP_BACKEND_URL`), `usePoll(path, ms)`, `timeAgo`, `countdown`, `fmt`
+- `lib/api.js`: axios instance (same origin when built with `REACT_APP_SAME_ORIGIN`, the normal install; `REACT_APP_BACKEND_URL` for the dev server), `usePoll(path, ms)`, `timeAgo`, `countdown`, `fmt`
 - `lib/store.js`: global context (meta, agents, workspace, providers)
 - `components/common.jsx`: StatusDot, AgentAvatar, QuotaBar, PageHeader, Card, Empty, TaskStatus, RoleTag, Stepper
 - `components/Layout.jsx` (sidebar plus mobile nav) and `components/TaskSheet.jsx` (task detail drawer)
@@ -111,7 +111,7 @@ Rules:
 ## 5. Engineering rules (non-negotiable)
 
 - All backend routes are prefixed with `/api`. The backend binds `0.0.0.0:8001`.
-- **Configuration comes only from env vars.** Use `MONGO_URL`, `DB_NAME`, `REACT_APP_BACKEND_URL` and `EMERGENT_LLM_KEY` (optional when every agent runs on a subscription CLI), plus `GITHUB_TOKEN`. Optional: `AGENTOS_CLI_TIMEOUT`, `AGENTOS_WORKDIR`, `AGENTOS_DATA_DIR`. Never hardcode URLs or keys, and never put defaults on required config.
+- **Configuration comes only from env vars.** Use `MONGO_URL`, `DB_NAME` and `EMERGENT_LLM_KEY` (optional; the built-in models also need `requirements-emergent.txt`), plus `GITHUB_TOKEN`. Optional: `AGENTOS_CLI_TIMEOUT`, `AGENTOS_WORKDIR`, `AGENTOS_DATA_DIR`, `AGENTOS_HOME`. Installation and running are `install.py` (the `agentos` command): it serves the built dashboard from the backend on one port, so `/api` and the pages share an origin. Keep `install.py` standard-library only: it runs before any package is installed. Never hardcode URLs or keys, and never put defaults on required config.
 - Frontend packages: **yarn only**, never npm. Python packages: `pip install x && pip freeze > requirements.txt`.
 - Never return Mongo `_id` (projection `{"_id": 0}`). Timestamps are UTC ISO strings (`datetime.now(timezone.utc)`).
 - Prefer **soft delete** (`is_deleted`). Hard deletes must be narrowly filtered and triggered by an explicit user action. Workspace reset requires typing `RESET`.

@@ -11,22 +11,40 @@ Agents run on the coding-agent subscriptions you already have (Claude Code, Code
 
 ## Quick start
 
-You need Python 3.11+, Node.js 18+, Docker Desktop (running) and at least one coding agent installed and signed in.
+You need at least one coding agent installed and signed in (Claude Code, Codex, GitHub Copilot CLI, Google Antigravity or Cursor). The installer takes care of everything else.
 
-```bash
-python install.py
+**Windows** (PowerShell):
+```powershell
+irm https://raw.githubusercontent.com/Shaf2665/agent-company/main/scripts/bootstrap.ps1 | iex
 ```
 
-The script checks your machine, starts MongoDB in Docker, installs the backend and dashboard packages, creates the two `.env` files, and asks whether to open the dashboard.
+**Linux** (tested on Ubuntu 24.04 and Rocky Linux 9; other apt, dnf and pacman systems should work):
+```bash
+curl -fsSL https://raw.githubusercontent.com/Shaf2665/agent-company/main/scripts/bootstrap.sh | bash
+```
+
+Already cloned the repository? Run `install.cmd` (Windows) or `./install.sh` (Linux) in it.
+
+The installer:
+1. installs Python, Node.js and Git if they are missing, after asking once;
+2. downloads the code into `~/agent-company`;
+3. installs the backend packages and builds the dashboard;
+4. downloads MongoDB (no Docker needed);
+5. offers a desktop shortcut and start on login;
+6. starts AgentOS at <http://localhost:8001>.
+
+Day to day, use the **AgentOS shortcut**, or these commands in the project folder (`agentos.cmd` on Windows, `./agentos` on Linux):
 
 | Command | What it does |
 |---|---|
-| `python install.py` | Set everything up, then ask whether to open the dashboard |
-| `python install.py --start` | Start the app (every time after the first) |
-| `python install.py --check` | Only report what is installed; change nothing |
-| `python install.py --no-env` | Set up, but leave the two `.env` files to you |
+| `agentos start` | Start and open the dashboard; add `--background` to run without a window |
+| `agentos stop` | Stop it |
+| `agentos status` | What is running, and which coding agents were found |
+| `agentos update` | Get the latest version; reinstall and rebuild only what changed |
+| `agentos autostart on` / `off` | Start AgentOS when you log in |
+| `agentos install` | Run the setup again (safe to repeat) |
 
-It is safe to run again: it never overwrites an existing `.env` file. The dashboard opens at <http://localhost:3000>; press `Ctrl+C` in the script's window to stop the app.
+Used AgentOS before with Docker? Your data is in the `agentos-mongo` container: start Docker and add `--docker` to keep using it.
 
 ---
 
@@ -55,16 +73,17 @@ It is safe to run again: it never overwrites an existing `.env` file. The dashbo
 ---
 
 ## 1. Requirements
-- **Python 3.11+**
-- **Node.js 18+** (Yarn comes through `corepack`, which ships with Node; do not use npm)
-- **MongoDB 6+**: `install.py` runs it in Docker; any MongoDB reachable on port 27017 also works
+The installer installs or downloads all of these except the coding agent.
+- **Python 3.11+** and **Node.js 18+** (Node is only used to build the dashboard during installation and updates)
+- **Git**, to download and update the code
+- **MongoDB**: the installer downloads the official server into `~/.agentos/mongodb` and starts it on port 27017. A MongoDB already running on that port is used instead, and `--docker` runs it in Docker.
 - At least one **coding agent installed and signed in** on the machine that runs the backend: Claude Code (`claude`), Codex (`codex`), GitHub Copilot CLI (`copilot`), Google Antigravity (`agy`) or Cursor (`cursor-agent`). Your CEO runs on it.
-- Optional: an **Emergent LLM key** for the built-in models and cloud file storage, or your own provider keys added in the app
+- Optional: the **built-in Emergent models**: add `EMERGENT_LLM_KEY` to `backend/.env` and run `agentos install --with-emergent`
 - Optional: a **GitHub token** for pull requests and merging
 
 ## 2. Configuration
 
-`install.py` creates both files. Their contents:
+The installer creates `backend/.env`:
 
 `backend/.env`
 ```env
@@ -75,45 +94,44 @@ EMERGENT_LLM_KEY=sk-emergent-...   # optional: built-in models and cloud file st
 GITHUB_TOKEN=ghp_...               # optional: pull requests and merge approvals
 ```
 
-`frontend/.env`
-```env
-REACT_APP_BACKEND_URL=http://localhost:8001
-```
-
 | Optional backend setting | Effect |
 |---|---|
 | `AGENTOS_CLI_TIMEOUT` | Seconds before a coding-agent call is stopped (default 600) |
 | `AGENTOS_WORKDIR` | Folder the coding agents run in (default `~/.agentos/workspace`) |
 | `AGENTOS_DATA_DIR` | Where files, the memory search model and project maps are kept (default `~/.agentos/files`) |
+| `AGENTOS_HOME` | Where the installer keeps MongoDB, logs and process files (default `~/.agentos`) |
 
 > Settings are read from these files only; nothing is hardcoded. For GitHub, a **fine-grained token** limited to your repos with *Contents* and *Pull requests* set to read & write is enough.
 
 ## 3. Install and run by hand
 
-What `install.py` does, step by step:
+What the installer does, step by step, for people who want to see or change it:
 
 ```bash
-# Database
+# Database: any MongoDB on port 27017, for example
 docker run -d --name agentos-mongo -p 27017:27017 mongo:7
 
 # Backend
 cd backend
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -r requirements-local.txt --extra-index-url https://d33sy5i8bnduwe.cloudfront.net/simple/
-uvicorn server:app --port 8001
+pip install -r requirements-local.txt
+# optional, built-in Emergent models:
+# pip install -r requirements-emergent.txt --extra-index-url https://d33sy5i8bnduwe.cloudfront.net/simple/
 
-# Dashboard (new terminal)
-cd frontend
+# Dashboard, built once and served by the backend
+cd ../frontend
 corepack yarn install
-corepack yarn start            # opens http://localhost:3000
+REACT_APP_SAME_ORIGIN=true corepack yarn build     # PowerShell: $env:REACT_APP_SAME_ORIGIN="true"; corepack yarn build
+
+# Run: one program on one port
+cd ../backend
+uvicorn server:app --port 8001                     # open http://localhost:8001
 ```
 
-- Use `requirements-local.txt`. `requirements.txt` is the full freeze of the Emergent cloud image and does not resolve on a normal machine.
-- Every backend route lives under `/api` (for example `http://localhost:8001/api/workspace`).
-- The first time memory is used, the backend downloads a small search model (about 100 MB).
-- For a production build, run `corepack yarn build` and serve `frontend/build` behind the same domain as the API, so that `/api/*` goes to the backend.
-
-> The Agent Browser's inspector needs the dashboard and the API on the **same origin**. Locally, either serve both through a reverse proxy (for example nginx: `/` → :3000, `/api` → :8001) and set `REACT_APP_BACKEND_URL` to that origin, or add `"proxy": "http://localhost:8001"` to `frontend/package.json` and set `REACT_APP_BACKEND_URL=http://localhost:3000`.
+- **Dependencies:** use `requirements-local.txt`. `requirements.txt` is the full freeze of the Emergent cloud image and does not resolve on a normal machine.
+- **Routes:** every backend route lives under `/api` (for example `http://localhost:8001/api/workspace`). When `frontend/build` exists, the backend serves the dashboard on the same port, so the Agent Browser inspector works without extra setup.
+- **Editing the dashboard:** `agentos start --dev` runs the backend plus the dashboard's development server with live reload at <http://localhost:3000>.
+- **First use of memory:** the backend downloads a small search model (about 100 MB).
 
 ## 4. First run
 1. The **onboarding wizard** asks for a company name, then for your **CEO**: a name, one of the coding agents found on this machine, and a model. **Test connection** sends one small message to confirm the agent is signed in and shows its current usage limits.
@@ -159,7 +177,9 @@ Shared Brain pushes write into each CLI's native config inside marked `agentos` 
 
 ## 7. Project structure
 ```
-install.py   one-step setup and start
+install.py   setup and the agentos command (install, start, stop, status, update, autostart)
+agentos, agentos.cmd, install.sh, install.cmd   short launchers for it
+scripts/bootstrap.sh, scripts/bootstrap.ps1     one-line installers (install Python, Node.js and Git when missing)
 guide.md     setup and user guide
 design.md    architecture, design system and how to extend
 backend/
@@ -172,7 +192,7 @@ backend/
   ext.py              Shared Brain, files, providers, memory and map endpoints
   storage.py          file storage (local folder or Emergent Object Storage)
   browser.py · shots.py · github.py · catalog.py · connector_agent.py
-  requirements-local.txt   dependencies for your own machine
+  requirements-local.txt   dependencies for your own machine (requirements-emergent.txt: optional built-in models)
   tests/              unit, database and live API tests
 frontend/src/
   pages/*             one file per screen (Ceo, Onboarding, ProjectDetail, Brain, Usage, …)
@@ -194,19 +214,22 @@ MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/
 ## 9. Troubleshooting
 | Symptom | Fix |
 |---|---|
-| `install.py` stops with "Docker is installed but not running" | Start Docker Desktop, wait until it is ready, run the script again |
-| Wizard says a coding agent is "Not found on this machine" | Install it, sign in once in a terminal, restart the backend from a new terminal so it sees the updated PATH, then press **Re-check** |
+| The installer says winget is not available (Windows) | Install "App Installer" from the Microsoft Store, or install Python, Node.js and Git yourself, then run it again |
+| The installer cannot use sudo (Linux) | Install Python 3.11+, Node.js 18+ and Git with your package manager, then run it again |
+| "MongoDB could not be set up automatically" | Your Linux has no official MongoDB build (for example Arch). Start MongoDB yourself on port 27017, or install Docker and run `agentos install --docker` |
+| MongoDB does not start on Windows | The installer runs Microsoft's Visual C++ runtime installer when needed. If that was cancelled, run `agentos start` again and allow it. Details are in `~/.agentos/logs/mongod.log` |
+| "Port 8001 is used by another program" | Close that program, or stop an older copy with `agentos stop` |
+| Wizard says a coding agent is "Not found on this machine" | Install it, sign in once in a terminal, then `agentos stop` and `agentos start`, and press **Re-check** |
 | **Test connection** fails | The message shown is the coding agent's own error: usually not signed in, or the model is not on your plan |
 | Cursor CLI crashes on Windows with "Application Control policy has blocked this file" | Windows Smart App Control is blocking Cursor's unsigned module; Cursor cannot run until that is turned off |
 | A requirement stays "In progress" | Check the project's **Autopilot** switch and that someone on its team is available. The requirement card shows a note when it is waiting |
 | Memory search says "keyword-only" | The search model is downloaded on first use; the backend needs internet access once. Search still works by keyword meanwhile |
-| Backend fails with `KeyError: 'MONGO_URL'` | `backend/.env` is missing; run `python install.py` or create it (section 2) |
+| "Built-in models need the Emergent extra" | Add `EMERGENT_LLM_KEY` to `backend/.env` and run `agentos install --with-emergent`, or run the agent on a subscription CLI |
+| Something else went wrong | `agentos status`, then the logs in `~/.agentos/logs/` (`backend.log`, `mongod.log`) |
 | `pip install -r requirements.txt` fails | Use `requirements-local.txt` (section 3) |
-| "Budget exceeded" / LLM errors on built-in models | Top up the Emergent Universal Key, or run agents on a subscription CLI or your own provider |
 | Pull requests not created | Add `GITHUB_TOKEN`, set the project's GitHub URL (Project → Git), and make sure the repo has at least one commit |
 | Connector shows offline | Check the `--server` URL and token. The machine must reach the server over HTTPS |
 | Agent Browser can't open a page | Use a public URL or a tunnel. Some sites block server fetches; try with **Run scripts** on |
-| Inspector doesn't select elements | The dashboard and the API must share one origin (see section 3) |
 
 ## Security notes
 - AgentOS is a **single-owner workspace with no login**, and it can start coding agents on the machine it runs on. Keep it on `localhost`; don't expose it without putting authentication in front of it.

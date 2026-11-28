@@ -34,7 +34,7 @@ export default function Connectors() {
       {list && !list.length && <Empty icon={Laptop} title="No machines connected" text="Until you connect one, agents use the built-in AI runtime so work never stops." />}
       <div className="space-y-4">
         {(list || []).map((c) => {
-          const cmd = `python3 agentos_connector.py --server ${BASE} --token ${c.token} --workdir /path/to/your/repo`;
+          const cmd = `python3 agentos_connector.py --server ${BASE || window.location.origin} --token ${c.token} --workdir /path/to/your/repo`;
           return (
             <Card key={c.id} className="p-5" data-testid={`connector-${c.id}`}>
               <div className="flex items-center gap-3">

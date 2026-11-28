@@ -6,7 +6,6 @@ import asyncio
 import logging
 from datetime import datetime, timezone, timedelta
 import httpx
-from emergentintegrations.llm.chat import LlmChat, UserMessage, TextDelta, StreamDone, ImageContent
 from catalog import MODELS, ROLES, REVIEWED_ROLES, VENDORS, stages_for
 import storage
 import github
@@ -42,10 +41,32 @@ def parse(ts):
     return datetime.fromisoformat(ts) if ts else None
 
 
+def emergent():
+    """The built-in Emergent models are an optional extra: most installs run agents on subscription CLIs or own API keys."""
+    try:
+        from emergentintegrations.llm import chat
+    except ImportError:
+        raise RuntimeError("Built-in models need the Emergent extra. Install it with: agentos install --with-emergent") from None
+    if not os.environ.get("EMERGENT_LLM_KEY"):
+        raise RuntimeError("Built-in models need EMERGENT_LLM_KEY in backend/.env")
+    return chat
+
+
 def chat_client(model_id, system, session):
     model_id = model_id if model_id in MODELS else "claude-sonnet-5-5"
-    return LlmChat(api_key=os.environ["EMERGENT_LLM_KEY"], session_id=session, system_message=system).with_model(
+    return emergent().LlmChat(api_key=os.environ["EMERGENT_LLM_KEY"], session_id=session, system_message=system).with_model(
         MODELS[model_id]["provider"], model_id)
+
+
+async def stream_builtin(model_id, system, prompt, images=None):
+    """Yields the text of a built-in model's reply as it streams."""
+    c = emergent()
+    msg = c.UserMessage(text=prompt, file_contents=[c.ImageContent(image_base64=b) for b in images]) if images else c.UserMessage(text=prompt)
+    async for ev in chat_client(model_id, system, uid()).stream_message(msg):
+        if isinstance(ev, c.TextDelta):
+            yield ev.content
+        elif isinstance(ev, c.StreamDone):
+            break
 
 
 async def provider_complete(provider_id, model, system, prompt, images=None):
@@ -88,14 +109,7 @@ async def agent_complete(agent, system, prompt, images=None):
 
 
 async def llm_complete(model_id, system, prompt, images=None):
-    out = []
-    msg = UserMessage(text=prompt, file_contents=[ImageContent(image_base64=b) for b in images]) if images else UserMessage(text=prompt)
-    async for ev in chat_client(model_id, system, uid()).stream_message(msg):
-        if isinstance(ev, TextDelta):
-            out.append(ev.content)
-        elif isinstance(ev, StreamDone):
-            break
-    return "".join(out).strip()
+    return "".join([t async for t in stream_builtin(model_id, system, prompt, images)]).strip()
 
 
 def est_tokens(*texts):

@@ -1,52 +1,102 @@
 #!/usr/bin/env python3
-"""One-step setup for Agent Company (AgentOS). Works on Windows, macOS and Linux; needs only Python 3.11+ to start.
+"""Install and run AgentOS (Agent Company) on Windows or Linux. Needs only Python 3.11+ to begin with.
 
-    python install.py            set everything up, then ask whether to open the dashboard
-    python install.py --start    skip the setup and just start the app
-    python install.py --check    only report what is installed; change nothing
-    python install.py --no-env   set up, but leave the two .env files to you
+    agentos install              set everything up (safe to run again), then offer to start
+    agentos start                start and open the dashboard (add --background to run without a window)
+    agentos stop                 stop it
+    agentos status               what is running and what was found
+    agentos update               get the latest version and rebuild what changed
+    agentos autostart on|off     start AgentOS when you log in
 
-Safe to run again: it never overwrites an existing .env file and only installs what is missing.
+`agentos` is agentos.cmd on Windows and ./agentos on Linux; `python install.py <command>` works everywhere.
+Options: --background, --no-browser, --dev (dashboard dev server on :3000), --docker (MongoDB in Docker),
+--with-emergent (built-in Emergent models), --no-env (leave backend/.env to you), --yes (accept every default).
 """
 import argparse
+import hashlib
+import io
+import json
 import os
+import platform
 import shutil
 import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import urllib.request
+import webbrowser
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 BACKEND, FRONTEND = ROOT / "backend", ROOT / "frontend"
 WIN = os.name == "nt"
 VENV_PY = BACKEND / ".venv" / ("Scripts/python.exe" if WIN else "bin/python")
-MONGO = "agentos-mongo"
-PIP_INDEX = "https://d33sy5i8bnduwe.cloudfront.net/simple/"  # hosts the emergentintegrations package
-AGENTS = {"Claude Code": "claude", "Codex": "codex", "GitHub Copilot CLI": "copilot", "Google Antigravity": "agy", "Cursor": "cursor-agent"}
-BACKEND_ENV = 'MONGO_URL="mongodb://localhost:27017"\nDB_NAME="agentos"\nCORS_ORIGINS="*"\n'
-FRONTEND_ENV = "REACT_APP_BACKEND_URL=http://localhost:8001\n"
+HOME = Path(os.environ.get("AGENTOS_HOME") or Path.home() / ".agentos")
+MONGO_HOME, LOGS, RUN = HOME / "mongodb", HOME / "logs", HOME / "run"
+MONGOD = MONGO_HOME / "bin" / ("mongod.exe" if WIN else "mongod")
+BUILD = FRONTEND / "build"
+PORT, MONGO_PORT = 8001, 27017
+URL = f"http://localhost:{PORT}"
+DOCKER_MONGO = "agentos-mongo"
+PIP_INDEX = "https://d33sy5i8bnduwe.cloudfront.net/simple/"  # hosts the optional emergentintegrations package
+MONGO_FEED = "https://downloads.mongodb.org/current.json"
+MONGO_SERIES = ("8.0", "7.0")  # long-term-support lines tried first; the newest release is the fallback
+AGENTS = {"Claude Code": ("claude", "npm install -g @anthropic-ai/claude-code"), "Codex": ("codex", "npm install -g @openai/codex"),
+          "GitHub Copilot CLI": ("copilot", "npm install -g @github/copilot"), "Google Antigravity": ("agy", "see antigravity.google"),
+          "Cursor": ("cursor-agent", "see cursor.com/cli")}
+BACKEND_ENV = f'MONGO_URL="mongodb://localhost:{MONGO_PORT}"\nDB_NAME="agentos"\nCORS_ORIGINS="*"\n'
+YES = False  # --yes: accept every default without asking
 
 
+# ---------- small helpers ----------
 def say(text=""):
-    print(text, flush=True)
+    try:
+        print(text, flush=True)  # a no-op when started by pythonw (no console)
+    except (OSError, ValueError):  # output closed (a pipe that went away): keep working, the log has the details
+        pass
 
 
 def step(text):
     say(f"\n== {text}")
 
 
-def stop(text):
-    say(f"\nStopped: {text}")
+def notify(text):
+    """Shows a message even when there is no terminal (started from a shortcut or at login)."""
+    say(text)
+    if sys.stdout is None and WIN:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, text, "AgentOS", 0x40)
+    elif not sys.stdout or not sys.stdout.isatty():
+        if shutil.which("notify-send"):
+            subprocess.run(["notify-send", "AgentOS", text], capture_output=True)
+
+
+def fail(text):
+    LOGS.mkdir(parents=True, exist_ok=True)
+    with open(LOGS / "agentos.log", "a", encoding="utf-8") as fh:
+        fh.write(f"{time.ctime()}  {text}\n")
+    notify(f"Stopped: {text}")
     sys.exit(1)
 
 
-def run(cmd, cwd=None, quiet=False):
+def ask(question, default=True):
+    if YES or not sys.stdin or not sys.stdin.isatty():
+        return default
+    try:
+        answer = input(f"{question} [{'Y/n' if default else 'y/N'}] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return default
+    return default if not answer else answer in ("y", "yes")
+
+
+def run(cmd, cwd=None, quiet=False, env=None):
     """Runs a command and returns True when it succeeded. Programs are looked up first: on Windows many are .cmd files."""
     exe = shutil.which(cmd[0]) or cmd[0]
     try:
-        p = subprocess.run([exe] + list(cmd[1:]), cwd=cwd, capture_output=quiet, text=True)
+        p = subprocess.run([exe] + list(cmd[1:]), cwd=cwd, capture_output=quiet, text=True, env=env)
     except OSError:
         return False
     return p.returncode == 0
@@ -58,14 +108,21 @@ def listening(port):
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def wait_for(check, seconds, what):
+def wait_for(check, seconds):
     end = time.time() + seconds
     while time.time() < end:
         if check():
             return True
         time.sleep(1)
-    say(f"   ... still waiting for {what}")
     return False
+
+
+def api_up():
+    try:
+        with urllib.request.urlopen(f"{URL}/api/", timeout=2) as r:
+            return r.status == 200
+    except OSError:
+        return False
 
 
 def node_major():
@@ -76,168 +133,634 @@ def node_major():
         return 0
 
 
-def check():
-    """Reports what is on this machine. Returns the list of things that block the setup."""
-    step("Checking this computer")
-    missing = []
-    ok = sys.version_info >= (3, 11)
-    say(f"   Python {sys.version.split()[0]:<12} {'ok' if ok else 'too old: 3.11 or newer is needed'}")
-    if not ok:
-        missing.append("Python 3.11 or newer (https://www.python.org/downloads/)")
-    major = node_major()
-    say(f"   Node.js {('v' + str(major)) if major else 'not found':<11} {'ok' if major >= 18 else 'needed: version 18 or newer'}")
-    if major < 18:
-        missing.append("Node.js 18 or newer (https://nodejs.org)")
-    if not shutil.which("corepack"):
-        say("   corepack     not found (it comes with Node.js)")
-        missing.append("corepack, which ships with Node.js 18+")
-    if listening(27017):
-        say("   MongoDB      already running on port 27017")
-    elif shutil.which("docker"):
-        say("   Docker       found (used to run the MongoDB database)")
-    else:
-        say("   MongoDB      not running, and Docker was not found")
-        missing.append("Docker Desktop (https://www.docker.com/products/docker-desktop/), or MongoDB running on port 27017")
-    found = [name for name, exe in AGENTS.items() if shutil.which(exe)]
-    say(f"   Coding agents found: {', '.join(found) if found else 'none'}")
-    if not found:
-        say("   Note: your CEO needs one of: " + ", ".join(AGENTS) + ". Install one and sign in before the first run.")
-    return missing
-
-
-def database():
-    step("Database (MongoDB)")
-    if listening(27017):
-        say("   Already running.")
+def refresh_path():
+    """Windows: re-read PATH from the registry, so programs installed after this window opened are found."""
+    if not WIN:
         return
-    if not run(["docker", "info"], quiet=True):
-        stop("Docker is installed but not running. Start Docker Desktop, wait until it is ready, and run this script again.")
-    if run(["docker", "start", MONGO], quiet=True):
-        say(f"   Started the existing '{MONGO}' container.")
-    else:
-        say("   Creating the database container (first time only, downloads MongoDB)...")
-        if not run(["docker", "run", "-d", "--name", MONGO, "-p", "27017:27017", "-v", f"{MONGO}-data:/data/db", "mongo:7"]):
-            stop("Docker could not start MongoDB. The message above says why.")
-    if not wait_for(lambda: listening(27017), 60, "MongoDB"):
-        stop("MongoDB did not start listening on port 27017.")
-    say("   Ready.")
+    import winreg
+    parts = []
+    for hive, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                      (winreg.HKEY_CURRENT_USER, "Environment")):
+        try:
+            with winreg.OpenKey(hive, key) as k:
+                parts += os.path.expandvars(winreg.QueryValueEx(k, "Path")[0]).split(";")
+        except OSError:
+            pass
+    seen, merged = set(), []
+    for p in parts + os.environ.get("PATH", "").split(";"):
+        if p and p.lower() not in seen:
+            seen.add(p.lower())
+            merged.append(p)
+    os.environ["PATH"] = ";".join(merged)
 
 
-def backend():
-    step("Backend (Python packages; the first time takes a few minutes)")
-    if not VENV_PY.exists():
-        if not run([sys.executable, "-m", "venv", str(BACKEND / ".venv")]):
-            stop("Could not create the Python environment in backend/.venv")
-    run([str(VENV_PY), "-m", "pip", "install", "-q", "--upgrade", "pip"], quiet=True)
-    if not run([str(VENV_PY), "-m", "pip", "install", "-q", "-r", "requirements-local.txt", "--extra-index-url", PIP_INDEX], cwd=BACKEND):
-        stop("Installing the backend packages failed. The message above says why (often: no internet connection).")
-    say("   Ready.")
+def files_hash(paths):
+    """A fingerprint of files (and folders, recursively), used to skip work that is already done."""
+    h = hashlib.sha1()
+    for p in paths:
+        for f in sorted(p.rglob("*") if p.is_dir() else [p]):
+            if f.is_file():
+                h.update(str(f.relative_to(p.parent)).replace("\\", "/").encode())
+                h.update(f.read_bytes())
+    return h.hexdigest()
 
 
-def frontend():
-    step("Dashboard (Node packages; the first time takes a few minutes)")
-    if not run(["corepack", "yarn", "install", "--frozen-lockfile", "--silent"], cwd=FRONTEND):
-        stop("Installing the dashboard packages failed. The message above says why.")
-    say("   Ready.")
+def yarn():
+    """How to run Yarn 1 (the dashboard pins yarn@1.22.22): corepack where Node still ships it, else npx."""
+    return ["corepack", "yarn"] if shutil.which("corepack") else ["npx", "--yes", "yarn@1.22.22"]
 
 
-def env_files():
-    step("Settings files")
-    for path, text in ((BACKEND / ".env", BACKEND_ENV), (FRONTEND / ".env", FRONTEND_ENV)):
-        if path.exists():
-            say(f"   Kept your existing {path.relative_to(ROOT)}")
-        else:
-            path.write_text(text, encoding="utf-8")
-            say(f"   Created {path.relative_to(ROOT)}")
-
-
-def api_up():
+def read_text(path):
     try:
-        with urllib.request.urlopen("http://localhost:8001/api/", timeout=2) as r:
-            return r.status == 200
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+# ---------- processes we start in the background ----------
+def detached(cmd, log, cwd=None, env=None):
+    LOGS.mkdir(parents=True, exist_ok=True)
+    out = open(LOGS / log, "a", encoding="utf-8")
+    flags = (0x00000008 | 0x00000200) if WIN else 0  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    return subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                            creationflags=flags, start_new_session=not WIN, close_fds=True)
+
+
+def remember(name, proc):
+    RUN.mkdir(parents=True, exist_ok=True)
+    (RUN / f"{name}.pid").write_text(str(proc.pid))
+
+
+def ours(pid, word):
+    """True when process `pid` is still the program we started (process ids are reused)."""
+    try:
+        if WIN:
+            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout.lower()
+            return word in out
+        return word in Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="ignore").lower()
     except OSError:
         return False
 
 
-def kill(proc):
-    if proc and proc.poll() is None:
-        if WIN:  # the dashboard runs as a tree of node processes: stop the whole tree
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+def kill(name, word):
+    pidfile = RUN / f"{name}.pid"
+    try:
+        pid = int(read_text(pidfile))
+    except ValueError:
+        return False
+    pidfile.unlink(missing_ok=True)
+    if not ours(pid, word):
+        return False
+    if WIN:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+    else:
+        import signal
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                return False
+    return True
+
+
+# ---------- MongoDB ----------
+def os_release():
+    info = {}
+    for line in read_text(Path("/etc/os-release")).splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            info[k] = v.strip().strip('"')
+    return info
+
+
+UBUNTU_CODENAMES = {"focal": "20.04", "jammy": "22.04", "noble": "24.04", "plucky": "25.04", "questing": "25.10"}
+
+
+def mongo_targets(system, osr):
+    """MongoDB build names to try for this machine, best first."""
+    if system == "Windows":
+        return ["windows"]
+    ids = [osr.get("ID", "")] + osr.get("ID_LIKE", "").split()
+    version = osr.get("VERSION_ID", "")
+    if "ubuntu" in ids:  # derivatives (Mint, Pop!_OS...) carry the Ubuntu release they are built on
+        v = version if osr.get("ID") == "ubuntu" else UBUNTU_CODENAMES.get(osr.get("UBUNTU_CODENAME", ""), version)
+        try:
+            n = int(v.replace(".", "")[:4])
+        except ValueError:
+            n = 2404
+        return [f"ubuntu{x}" for x in (2604, 2404, 2204, 2004) if x <= n]
+    if "debian" in ids:
+        try:
+            n = int(version.split(".")[0]) if osr.get("ID") == "debian" else 12
+        except ValueError:
+            n = 12
+        return [f"debian{x}" for x in (13, 12, 11) if x <= n]
+    if osr.get("ID") == "amzn":
+        return ["amazon2023"] if version.startswith("2023") else ["amazon2"]
+    if {"rhel", "centos", "fedora"} & set(ids) or osr.get("ID") in ("rocky", "almalinux", "ol"):
+        if osr.get("ID") == "fedora":
+            return ["rhel93", "rhel90", "rhel10"]  # best effort: MongoDB does not build for Fedora
+        major = version.split(".")[0]
+        return {"8": ["rhel8", "rhel80"], "9": ["rhel93", "rhel90"], "10": ["rhel10"]}.get(major, [])
+    if "suse" in " ".join(ids) or "sles" in ids:
+        return ["suse16"] if version.startswith("16") else ["suse15"]
+    return []  # Arch and others: no official build
+
+
+def pick_mongo(feed, system, machine, osr):
+    """The download to use from MongoDB's release feed: {'version', 'url', 'sha256', 'target'}, or None."""
+    arch = "aarch64" if machine.lower() in ("arm64", "aarch64") else "x86_64"
+    targets = mongo_targets(system, osr)
+    releases = [v for v in feed.get("versions", []) if v.get("production_release")]
+    ordered = [v for s in MONGO_SERIES for v in releases if v["version"].startswith(s + ".")] + releases
+    for target in targets:  # a build for this exact release first (its libraries match), the long-term line within it
+        for v in ordered:
+            for d in v.get("downloads", []):
+                if d.get("target") == target and d.get("arch") == arch and d.get("edition") in ("targeted", "base"):
+                    return {"version": v["version"], "url": d["archive"]["url"], "sha256": d["archive"].get("sha256"), "target": target}
+    return None
+
+
+class RangeFile(io.RawIOBase):
+    """A remote file read with HTTP range requests: lets zipfile pull one program out of an 800 MB archive."""
+
+    def __init__(self, url):
+        self.url, self.pos = url, 0
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=60) as r:
+            self.size = int(r.headers["Content-Length"])
+
+    def seekable(self):
+        return True
+
+    def readable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=0):
+        self.pos = offset if whence == 0 else self.pos + offset if whence == 1 else self.size + offset
+        return self.pos
+
+    def readinto(self, b):
+        n = min(len(b), self.size - self.pos)
+        if n <= 0:
+            return 0
+        req = urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-{self.pos + n - 1}"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            data = r.read()
+        b[:len(data)] = data
+        self.pos += len(data)
+        return len(data)
+
+
+def download(url, dest):
+    with urllib.request.urlopen(url, timeout=120) as r, open(dest, "wb") as out:
+        total, done, last = int(r.headers.get("Content-Length") or 0), 0, 0
+        while chunk := r.read(1 << 20):
+            out.write(chunk)
+            done += len(chunk)
+            if total and done - last > total / 10:
+                last = done
+                say(f"   {done * 100 // total}%")
+
+
+def mongod_works():
+    try:
+        return subprocess.run([str(MONGOD), "--version"], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def install_mongod():
+    """Downloads the official MongoDB server program into ~/.agentos/mongodb. Returns False when it is not possible here."""
+    try:
+        with urllib.request.urlopen(MONGO_FEED, timeout=60) as r:
+            feed = json.load(r)
+    except (OSError, ValueError) as e:
+        say(f"   Could not read MongoDB's release list: {e}")
+        return False
+    pick = pick_mongo(feed, platform.system(), platform.machine(), {} if WIN else os_release())
+    if not pick:
+        say("   MongoDB publishes no build for this system.")
+        return False
+    MONGOD.parent.mkdir(parents=True, exist_ok=True)
+    say(f"   Downloading MongoDB {pick['version']} ({pick['target']})...")
+    try:
+        if WIN:  # take only mongod.exe (30 MB) out of the 800 MB zip; zip's CRC check verifies it
+            z = zipfile.ZipFile(io.BufferedReader(RangeFile(pick["url"]), buffer_size=1 << 20))
+            for name in ("bin/mongod.exe", "bin/vc_redist.x64.exe"):
+                member = next((i for i in z.infolist() if i.filename.endswith(name)), None)
+                if member is None and name.endswith("mongod.exe"):
+                    raise StopIteration  # no server program in this archive
+                if member and (name.endswith("mongod.exe") or not mongod_works()):  # the runtime only when mongod needs it
+                    (MONGO_HOME / "bin" / Path(name).name).write_bytes(z.read(member))
         else:
-            proc.terminate()
+            with tempfile.TemporaryDirectory() as tmp:
+                archive = Path(tmp) / "mongodb.tgz"
+                download(pick["url"], archive)
+                if pick["sha256"] and hashlib.sha256(archive.read_bytes()).hexdigest() != pick["sha256"]:
+                    say("   The download is damaged (checksum mismatch).")
+                    return False
+                with tarfile.open(archive) as t:
+                    member = next(m for m in t.getmembers() if m.name.endswith("/bin/mongod"))
+                    MONGOD.write_bytes(t.extractfile(member).read())
+                MONGOD.chmod(0o755)
+    except (OSError, StopIteration, zipfile.BadZipFile, tarfile.TarError) as e:
+        say(f"   Download failed: {e}")
+        return False
+    if WIN and not mongod_works() and (MONGO_HOME / "bin" / "vc_redist.x64.exe").exists():
+        say("   Installing the Microsoft Visual C++ runtime MongoDB needs (Windows may ask for permission)...")
+        run([str(MONGO_HOME / "bin" / "vc_redist.x64.exe"), "/install", "/passive", "/norestart"])
+    if not mongod_works():
+        say(f"   {MONGOD} does not run on this system.")
+        return False
+    say("   Ready.")
+    return True
 
 
-def start():
-    """Starts the database, the backend and the dashboard, and keeps running until Ctrl+C."""
-    if not VENV_PY.exists() or not (FRONTEND / "node_modules").exists():
-        stop("The app is not installed yet. Run:  python install.py")
-    database()
-    for name in ("backend", "frontend"):
-        if not (ROOT / name / ".env").exists() and not os.environ.get("MONGO_URL" if name == "backend" else "REACT_APP_BACKEND_URL"):
-            stop(f"{name}/.env is missing. Run  python install.py  once (without --no-env), or create it as described in guide.md.")
+def docker_mongo():
+    if not shutil.which("docker"):
+        fail("--docker was given but Docker is not installed.")
+    if not run(["docker", "info"], quiet=True):
+        fail("Docker is installed but not running. Start Docker Desktop, wait until it is ready, and try again.")
+    if not run(["docker", "start", DOCKER_MONGO], quiet=True):
+        say("   Creating the database container (first time only)...")
+        if not run(["docker", "run", "-d", "--name", DOCKER_MONGO, "-p", f"{MONGO_PORT}:27017", "-v", f"{DOCKER_MONGO}-data:/data/db", "mongo:7"]):
+            fail("Docker could not start MongoDB. The message above says why.")
+
+
+def ensure_mongo(docker=False, start=True):
+    """Uses a running MongoDB, else the bundled one (downloaded on first use), else Docker when asked."""
+    if listening(MONGO_PORT):
+        return "running"
+    if docker:
+        docker_mongo()
+    else:
+        if not MONGOD.exists() and shutil.which("docker"):  # switching from the older Docker setup: the data stays in the container
+            say("   Note: if you used AgentOS before with Docker, your data is in the 'agentos-mongo' container. To keep it,\n"
+                "   start Docker Desktop and use --docker (for example: agentos start --docker). Otherwise a new, empty database is used.")
+        if not MONGOD.exists() and not install_mongod():
+            hint = "start MongoDB yourself on port 27017, install Docker and run with --docker, or use your distribution's MongoDB package"
+            fail(f"MongoDB could not be set up automatically: {hint}.")
+        if not start:
+            return "installed"
+        (MONGO_HOME / "data").mkdir(parents=True, exist_ok=True)
+        proc = detached([str(MONGOD), "--dbpath", str(MONGO_HOME / "data"), "--port", str(MONGO_PORT), "--bind_ip", "127.0.0.1"], "mongod.log")
+        remember("mongod", proc)
+    if not wait_for(lambda: listening(MONGO_PORT), 60):
+        fail(f"MongoDB did not start. See {LOGS / 'mongod.log'}")
+    return "started"
+
+
+# ---------- installation ----------
+def check(quiet=False):
+    """What is on this machine. Returns the list of things that block installation."""
+    if not quiet:
+        step("Checking this computer")
+    missing = []
+    if sys.version_info < (3, 11):
+        missing.append("Python 3.11 or newer (https://www.python.org/downloads/)")
+    needs_node = not dashboard_current()
+    major = node_major()
+    if needs_node and (major < 18 or not (shutil.which("corepack") or shutil.which("npx"))):
+        missing.append("Node.js 18 or newer, to build the dashboard (https://nodejs.org)")
+    mongo = ("already running" if listening(MONGO_PORT) else "bundled copy ready" if MONGOD.exists()
+             else "will be downloaded" if WIN or mongo_targets(platform.system(), os_release()) else "no automatic download for this system")
+    found = [name for name, (exe, _) in AGENTS.items() if shutil.which(exe)]
+    if not quiet:
+        say(f"   Python {sys.version.split()[0]:<10} {'ok' if sys.version_info >= (3, 11) else 'too old'}")
+        say(f"   Node.js {('v' + str(major)) if major else 'not found':<10} {'ok' if major >= 18 else 'needed' if needs_node else 'not needed (dashboard already built)'}")
+        say(f"   MongoDB      {mongo}")
+        say(f"   Coding agents found: {', '.join(found) or 'none'}")
+        if not found:
+            say("   Your CEO needs one coding agent, installed and signed in. For example:")
+            for name, (_, how) in AGENTS.items():
+                say(f"     {name:<20} {how}")
+    return missing
+
+
+def backend_deps(with_emergent):
+    step("Backend (Python packages; the first time takes a few minutes)")
+    if not VENV_PY.exists() and not run([sys.executable, "-m", "venv", str(BACKEND / ".venv")]):
+        fail("Could not create the Python environment in backend/.venv")
+    reqs = [BACKEND / "requirements-local.txt"] + ([BACKEND / "requirements-emergent.txt"] if with_emergent else [])
+    stamp, want = BACKEND / ".venv" / ".agentos-requirements", files_hash(reqs)
+    if read_text(stamp) == want:
+        say("   Already up to date.")
+        return
+    run([str(VENV_PY), "-m", "pip", "install", "-q", "--upgrade", "pip"], quiet=True)
+    for req in reqs:
+        extra = ["--extra-index-url", PIP_INDEX] if req.name == "requirements-emergent.txt" else []
+        if not run([str(VENV_PY), "-m", "pip", "install", "-q", "-r", req.name] + extra, cwd=BACKEND):
+            fail(f"Installing {req.name} failed. The message above says why (often: no internet connection).")
+    stamp.write_text(want)
+    say("   Ready.")
+
+
+def dashboard_hash():
+    return files_hash([FRONTEND / "src", FRONTEND / "public", FRONTEND / "package.json", FRONTEND / "yarn.lock",
+                       FRONTEND / "craco.config.js", FRONTEND / "tailwind.config.js"])
+
+
+def dashboard_current():
+    return (BUILD / "index.html").exists() and read_text(BUILD / ".agentos-build") == dashboard_hash()
+
+
+def node_packages():
+    stamp, want = FRONTEND / "node_modules" / ".agentos-lock", files_hash([FRONTEND / "yarn.lock", FRONTEND / "package.json"])
+    if read_text(stamp) == want:
+        return
+    say("   Installing dashboard packages...")
+    if not run(yarn() + ["install", "--frozen-lockfile", "--silent"], cwd=FRONTEND):
+        fail("Installing the dashboard packages failed. The message above says why.")
+    stamp.write_text(want)
+
+
+def build_dashboard():
+    step("Dashboard (built once; the first time takes a few minutes)")
+    if dashboard_current():
+        say("   Already up to date.")
+        return
+    node_packages()
+    say("   Building...")
+    env = {**os.environ, "REACT_APP_SAME_ORIGIN": "true", "GENERATE_SOURCEMAP": "false", "CI": "false"}
+    if not run(yarn() + ["build"], cwd=FRONTEND, quiet=True, env=env):
+        run(yarn() + ["build"], cwd=FRONTEND, env=env)  # show the error
+        fail("Building the dashboard failed. The message above says why.")
+    (BUILD / ".agentos-build").write_text(dashboard_hash())
+    say("   Ready.")
+
+
+def env_file():
+    path = BACKEND / ".env"
+    if path.exists():
+        say("   Kept your existing backend/.env")
+    else:
+        path.write_text(BACKEND_ENV, encoding="utf-8")
+        say("   Created backend/.env")
+
+
+def wants_emergent(flag):
+    return flag or "EMERGENT_LLM_KEY=" in read_text(BACKEND / ".env").replace(" ", "")
+
+
+# ---------- shortcuts and start on login ----------
+def launcher():
+    """(program, arguments) that start AgentOS without a terminal window."""
+    py = Path(sys.executable)
+    if WIN and (py.parent / "pythonw.exe").exists():
+        py = py.parent / "pythonw.exe"
+    return str(py), f'"{ROOT / "install.py"}" start --background'
+
+
+def win_shortcut(folder_expr, name, extra_args=""):
+    program, args = launcher()
+    icon = FRONTEND / "public" / "favicon.ico"
+    ps = (f"$d = {folder_expr}; $s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d '{name}.lnk')); "
+          f"$s.TargetPath = '{program}'; $s.Arguments = '{args}{extra_args}'; $s.WorkingDirectory = '{ROOT}'; "
+          + (f"$s.IconLocation = '{icon}'; " if icon.exists() else "") + "$s.Save()")
+    return run(["powershell", "-NoProfile", "-Command", ps], quiet=True)
+
+
+def desktop_entry(extra=""):
+    program, args = launcher()
+    icon = next((p for p in (FRONTEND / "public" / "logo192.png", FRONTEND / "public" / "favicon.ico") if p.exists()), None)
+    return ("[Desktop Entry]\nType=Application\nName=AgentOS\nComment=Your AI software company\n"
+            f"Exec={program} {args}{extra}\nTerminal=false\nCategories=Development;\n" + (f"Icon={icon}\n" if icon else ""))
+
+
+def shortcuts():
+    if WIN:
+        ok = win_shortcut("[Environment]::GetFolderPath('Programs')", "AgentOS")
+        ok = win_shortcut("[Environment]::GetFolderPath('Desktop')", "AgentOS") and ok
+        say("   Added AgentOS to the Start menu and the desktop." if ok else "   Could not create the shortcuts.")
+        return
+    apps = Path.home() / ".local/share/applications"
+    apps.mkdir(parents=True, exist_ok=True)
+    (apps / "agentos.desktop").write_text(desktop_entry(), encoding="utf-8")
+    desktop = Path(subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True, text=True).stdout.strip() or Path.home() / "Desktop") \
+        if shutil.which("xdg-user-dir") else Path.home() / "Desktop"
+    if desktop.is_dir():
+        target = desktop / "agentos.desktop"
+        shutil.copy(apps / "agentos.desktop", target)
+        target.chmod(0o755)
+        run(["gio", "set", str(target), "metadata::trusted", "true"], quiet=True)
+    say("   Added AgentOS to your applications menu" + (" and desktop." if desktop.is_dir() else "."))
+
+
+SYSTEMD_UNIT = Path.home() / ".config/systemd/user/agentos.service"
+XDG_AUTOSTART = Path.home() / ".config/autostart/agentos.desktop"
+
+
+def startup_folder():
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", "[Environment]::GetFolderPath('Startup')"], capture_output=True, text=True)
+    return Path(out.stdout.strip())
+
+
+def autostart(on):
+    if WIN:
+        if on:
+            ok = win_shortcut("[Environment]::GetFolderPath('Startup')", "AgentOS", " --no-browser")
+            say("   AgentOS will start when you log in." if ok else "   Could not set up start on login.")
+        else:
+            (startup_folder() / "AgentOS.lnk").unlink(missing_ok=True)
+            say("   AgentOS will no longer start when you log in.")
+        return
+    systemd = shutil.which("systemctl") and run(["systemctl", "--user", "show-environment"], quiet=True)
+    if on and systemd:
+        program, args = launcher()
+        SYSTEMD_UNIT.parent.mkdir(parents=True, exist_ok=True)
+        # the coding agents live on this user's PATH (~/.local/bin, npm global): give the service the same PATH
+        SYSTEMD_UNIT.write_text("[Unit]\nDescription=AgentOS\nAfter=network-online.target\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\n"
+                                f"Environment=PATH={os.environ.get('PATH', '')}\nExecStart={program} {args} --no-browser\n"
+                                f"ExecStop={program} \"{ROOT / 'install.py'}\" stop\n\n[Install]\nWantedBy=default.target\n", encoding="utf-8")
+        run(["systemctl", "--user", "daemon-reload"], quiet=True)
+        ok = run(["systemctl", "--user", "enable", "agentos.service"], quiet=True)
+        say("   AgentOS will start when you log in (systemd user service)." if ok else "   Could not enable the systemd user service.")
+    elif on:
+        XDG_AUTOSTART.parent.mkdir(parents=True, exist_ok=True)
+        XDG_AUTOSTART.write_text(desktop_entry(" --no-browser"), encoding="utf-8")
+        say("   AgentOS will start when you log in to your desktop.")
+    else:
+        if SYSTEMD_UNIT.exists():
+            run(["systemctl", "--user", "disable", "agentos.service"], quiet=True)
+            SYSTEMD_UNIT.unlink()
+        XDG_AUTOSTART.unlink(missing_ok=True)
+        say("   AgentOS will no longer start when you log in.")
+
+
+def autostart_enabled():
+    if WIN:
+        try:
+            return (startup_folder() / "AgentOS.lnk").exists()
+        except OSError:
+            return False
+    return SYSTEMD_UNIT.exists() or XDG_AUTOSTART.exists()
+
+
+# ---------- commands ----------
+def cmd_install(a):
+    missing = check()
+    if missing:
+        fail("install these first, then run this again:\n" + "\n".join(f" - {m}" for m in missing)
+             + "\nThe one-line installer in guide.md installs them for you.")
+    step("Settings")
+    if a.no_env:
+        say("   Skipped (--no-env): create backend/.env as described in guide.md.")
+    else:
+        env_file()
+    backend_deps(wants_emergent(a.with_emergent))
+    build_dashboard()
+    step("Database")
+    say(f"   MongoDB: {ensure_mongo(a.docker, start=False)}")
+    step("Shortcuts")
+    if ask("Add AgentOS to the Start menu / applications menu and the desktop?", True):
+        shortcuts()
+    if ask("Start AgentOS automatically when you log in?", False):
+        autostart(True)
+    say("\nSetup is complete.")
+    if ask("Start AgentOS now?", True):
+        a.background = True
+        cmd_start(a)
+    else:
+        say(f"\nStart it later with the AgentOS shortcut, or:  {'agentos.cmd' if WIN else './agentos'} start")
+
+
+def backend_cmd():
+    return [str(VENV_PY), "-m", "uvicorn", "server:app", "--host", "127.0.0.1", "--port", str(PORT)]
+
+
+def cmd_start(a):
+    refresh_path()
+    if not VENV_PY.exists():
+        fail(f"AgentOS is not installed yet. Run:  {'agentos.cmd' if WIN else './agentos'} install")
+    if not (BACKEND / ".env").exists() and not os.environ.get("MONGO_URL"):
+        fail("backend/.env is missing. Run the install again, or create it as described in guide.md.")
+    if not a.dev and not (BUILD / "index.html").exists():
+        fail("The dashboard has not been built. Run the install again.")
+    if api_up():
+        say(f"AgentOS is already running: {URL}")
+        if not a.no_browser:
+            webbrowser.open(URL)
+        return
+    if listening(PORT):
+        fail(f"Port {PORT} is used by another program. Close it and try again.")
+    started_db = ensure_mongo(a.docker) == "started" and not a.docker
+    if a.background and not a.dev:
+        remember("backend", detached(backend_cmd(), "backend.log", cwd=BACKEND))
+        if not wait_for(api_up, 90):
+            fail(f"The backend did not start. See {LOGS / 'backend.log'}")
+        say(f"AgentOS is running at {URL}")
+        say(f"Stop it with:  {'agentos.cmd' if WIN else './agentos'} stop")
+        if not a.no_browser:
+            webbrowser.open(URL)
+        return
     api = web = None
     try:
-        step("Starting the backend")
-        if listening(8001):
-            say("   Port 8001 is already in use: assuming the backend is already running.")
-        else:
-            api = subprocess.Popen([str(VENV_PY), "-m", "uvicorn", "server:app", "--port", "8001"], cwd=BACKEND)
-            if not wait_for(lambda: api_up() or api.poll() is not None, 90, "the backend") or api.poll() is not None:
-                stop("The backend did not start. Its message is shown above.")
-        say("   Running at http://localhost:8001")
-        step("Starting the dashboard (your browser opens by itself when it is ready)")
-        if listening(3000):
-            say("   Port 3000 is already in use: assuming the dashboard is already running.")
-            import webbrowser
-            webbrowser.open("http://localhost:3000")
-        else:
-            web = subprocess.Popen([shutil.which("corepack") or "corepack", "yarn", "start"], cwd=FRONTEND)
-            wait_for(lambda: listening(3000) or web.poll() is not None, 180, "the dashboard")
-            if web.poll() is not None:
-                stop("The dashboard did not start. Its message is shown above.")
-        say("\nAgent Company is running:  http://localhost:3000")
-        say("Leave this window open while you use it. Press Ctrl+C here to stop everything.\n")
-        while (api is None or api.poll() is None) and (web is None or web.poll() is None):
+        step("Starting")
+        api = subprocess.Popen(backend_cmd(), cwd=BACKEND)
+        remember("backend", api)
+        if not wait_for(lambda: api_up() or api.poll() is not None, 90) or api.poll() is not None:
+            fail("The backend did not start. Its message is shown above.")
+        target = URL
+        if a.dev:  # dashboard development server with live reload, talking to the backend on its own port
+            node_packages()
+            web = subprocess.Popen([shutil.which(yarn()[0]) or yarn()[0]] + yarn()[1:] + ["start"], cwd=FRONTEND,
+                                   env={**os.environ, "REACT_APP_BACKEND_URL": URL, "BROWSER": "none"})
+            wait_for(lambda: listening(3000) or web.poll() is not None, 180)
+            target = "http://localhost:3000"
+        say(f"\nAgentOS is running:  {target}\nKeep this window open. Press Ctrl+C here to stop it.\n")
+        if not a.no_browser:
+            webbrowser.open(target)
+        while api.poll() is None and (web is None or web.poll() is None):
             time.sleep(1)
-        say("One of the two programs stopped; shutting the other one down.")
     except KeyboardInterrupt:
         say("\nStopping...")
     finally:
-        kill(web)
-        kill(api)
-        say(f"Stopped. The database keeps running in Docker; stop it with:  docker stop {MONGO}")
+        for p in (web, api):
+            if p and p.poll() is None:
+                subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True) if WIN else p.terminate()
+        (RUN / "backend.pid").unlink(missing_ok=True)
+        if started_db:  # only the database this run started; one that was already running stays up
+            kill("mongod", "mongod")
+
+
+def cmd_stop(a):
+    stopped = [n for n, w in (("backend", "python"), ("mongod", "mongod")) if kill(n, w)]
+    if stopped:
+        say(f"Stopped: {', '.join(stopped)}.")
+    elif api_up():
+        say("AgentOS is running in another window: press Ctrl+C there to stop it.")
+    else:
+        say("AgentOS is not running.")
+
+
+def cmd_status(a):
+    refresh_path()
+    say(f"Dashboard:  {URL + ' (running)' if api_up() else 'not running'}")
+    say(f"Database:   {'running' if listening(MONGO_PORT) else 'not running'}"
+        + (" (bundled MongoDB)" if MONGOD.exists() else ""))
+    say(f"Installed:  {'yes' if VENV_PY.exists() and (BUILD / 'index.html').exists() else 'no'}"
+        + ("" if dashboard_current() else "  (dashboard out of date: run update)" if (BUILD / "index.html").exists() else ""))
+    say(f"Autostart:  {'on' if autostart_enabled() else 'off'}")
+    found = [name for name, (exe, _) in AGENTS.items() if shutil.which(exe)]
+    say(f"Coding agents: {', '.join(found) or 'none found'}")
+    say(f"Logs:       {LOGS}")
+
+
+def cmd_update(a):
+    step("Getting the latest version")
+    if (ROOT / ".git").exists() and not run(["git", "rev-parse", "--abbrev-ref", "@{u}"], cwd=ROOT, quiet=True):
+        say("   This branch does not follow a remote branch: skipped (use git yourself).")
+    elif (ROOT / ".git").exists():
+        if not run(["git", "pull", "--ff-only"], cwd=ROOT):
+            fail("git pull failed: you may have local changes. Commit or stash them and try again.")
+    else:
+        say("   Not a git checkout: skipped.")
+    was_running = api_up() and (RUN / "backend.pid").exists()
+    backend_deps(wants_emergent(a.with_emergent))
+    build_dashboard()
+    if was_running:
+        step("Restarting")
+        kill("backend", "python")
+        wait_for(lambda: not listening(PORT), 30)
+        a.background, a.no_browser = True, True
+        cmd_start(a)
+    say("\nUp to date.")
+
+
+def cmd_autostart(a):
+    if a.value not in ("on", "off"):
+        fail("Use:  autostart on   or   autostart off")
+    autostart(a.value == "on")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Set up and start Agent Company.")
-    ap.add_argument("--start", action="store_true", help="skip the setup and just start the app")
-    ap.add_argument("--check", action="store_true", help="only report what is installed")
-    ap.add_argument("--no-env", action="store_true", help="do not create backend/.env and frontend/.env")
+    global YES
+    ap = argparse.ArgumentParser(description="Install and run AgentOS.")
+    ap.add_argument("command", nargs="?", default="install", choices=["install", "start", "stop", "status", "update", "autostart", "check"])
+    ap.add_argument("value", nargs="?", help="on or off, for autostart")
+    ap.add_argument("--start", action="store_true", help=argparse.SUPPRESS)  # older spelling of `start`
+    ap.add_argument("--check", action="store_true", help=argparse.SUPPRESS)  # older spelling of `check`
+    ap.add_argument("--background", action="store_true", help="run without a window")
+    ap.add_argument("--no-browser", action="store_true", help="do not open the browser")
+    ap.add_argument("--dev", action="store_true", help="run the dashboard's development server on :3000")
+    ap.add_argument("--docker", action="store_true", help="run MongoDB in Docker instead of the bundled copy")
+    ap.add_argument("--with-emergent", action="store_true", help="also install the built-in Emergent models")
+    ap.add_argument("--no-env", action="store_true", help="do not create backend/.env")
+    ap.add_argument("--yes", "-y", action="store_true", help="accept every default without asking")
     a = ap.parse_args()
-    if a.start:
-        return start()
-    missing = check()
-    if a.check:
+    YES = a.yes
+    refresh_path()
+    command = "start" if a.start else "check" if a.check else a.command
+    if command == "check":
+        missing = check()
         say("\nEverything needed is here." if not missing else "\nMissing:\n" + "\n".join(f" - {m}" for m in missing))
         return
-    if missing:
-        stop("install these first, then run this script again:\n" + "\n".join(f" - {m}" for m in missing))
-    database()
-    backend()
-    frontend()
-    if a.no_env:
-        say("\n== Settings files\n   Skipped (--no-env). Create backend/.env and frontend/.env as described in guide.md.")
-    else:
-        env_files()
-    say("\nSetup is complete.")
-    try:
-        answer = input("Open the dashboard now? [Y/n] ").strip().lower() if sys.stdin.isatty() else "n"
-    except (EOFError, KeyboardInterrupt):
-        answer = "n"
-    if answer in ("", "y", "yes"):
-        start()
-    else:
-        say("\nTo start it later, run:  python install.py --start")
+    {"install": cmd_install, "start": cmd_start, "stop": cmd_stop, "status": cmd_status, "update": cmd_update, "autostart": cmd_autostart}[command](a)
 
 
 if __name__ == "__main__":
