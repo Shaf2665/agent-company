@@ -212,6 +212,14 @@ def cross_site(scope):
     return urlparse(origin).netloc not in (_header(scope, b"host"), _header(scope, b"x-forwarded-host"))
 
 
+def trusted_origins():
+    """Other pages allowed to call the API without a password: the dev server `agentos start --dev` names, and origins
+    listed by name in CORS_ORIGINS ("*" grants nothing)."""
+    named = {o.strip().rstrip("/") for o in os.environ.get("CORS_ORIGINS", "").split(",")} - {"", "*"}
+    dev = os.environ.get("AGENTOS_DEV_ORIGIN")
+    return named | ({dev} if dev else set())
+
+
 def allowed(a, scope):
     """None when the request may pass, else the reason it is refused. Only /api is protected: the dashboard files hold no data."""
     path = scope.get("path", "")
@@ -221,7 +229,12 @@ def allowed(a, scope):
         # DNS rebinding: a hostile page whose own name resolves to 127.0.0.1 is "same-origin" with us; its Host gives it away.
         # Safe because AgentOS binds 127.0.0.1 and every remote mode needs a password. No Host at all: not a browser.
         host = _header(scope, b"host")
-        return None if not host or loopback_host(host) else UNKNOWN_HOST
+        if host and not loopback_host(host):
+            return UNKNOWN_HOST
+        # Any website the owner visits could otherwise read the API (CORS_ORIGINS="*"): memory, personal facts.
+        if cross_site(scope) and _header(scope, b"origin") not in trusted_origins():
+            return CROSS_SITE
+        return None
     if a.locked():
         return None if path == "/api/auth/status" else "AgentOS has no usable password. Run: agentos password"
     parts = path.split("/")  # /api/browser/p/<key>/<pid>/<file...>

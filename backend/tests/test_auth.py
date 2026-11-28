@@ -360,3 +360,29 @@ def test_loopback_hosts_pass(tmp_path, monkeypatch):
     for base in ("http://localhost:8001", "http://127.0.0.1:8001"):
         _, c = make(tmp_path, monkeypatch, base_url=base)
         assert c.get("/api/agents").status_code == 200, base
+
+
+# ---------- no password: other websites must not read the API (CORS_ORIGINS="*" let them) ----------
+def test_other_sites_refused_without_password(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENTOS_DEV_ORIGIN", raising=False)
+    monkeypatch.setenv("CORS_ORIGINS", "*")
+    _, c = make(tmp_path, monkeypatch)
+    evil = {"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}
+    r = c.get("/api/agents", headers=evil)
+    assert r.status_code == 403 and r.json()["detail"] == auth.CROSS_SITE
+    assert c.post("/api/things", headers={"Origin": "https://evil.example"}).status_code == 403   # browsers without Sec-Fetch-Site
+    # an app an agent built, on another localhost port, is "same-site" but not the dashboard
+    assert c.get("/api/agents", headers={"Origin": "http://localhost:5173", "Sec-Fetch-Site": "same-site"}).status_code == 403
+    assert c.get("/api/agents", headers={"Sec-Fetch-Site": "same-origin"}).status_code == 200
+    assert c.get("/api/agents", headers={"Sec-Fetch-Site": "none"}).status_code == 200   # typed into the address bar
+    assert c.get("/api/agents").status_code == 200   # scripts, curl, connectors
+    assert c.get("/", headers=evil).status_code == 200   # the dashboard files hold no data
+
+
+def test_trusted_origins_allowed_without_password(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTOS_DEV_ORIGIN", "http://localhost:3000")   # agentos start --dev
+    monkeypatch.setenv("CORS_ORIGINS", "https://my.dashboard.example,*")
+    _, c = make(tmp_path, monkeypatch)
+    assert c.get("/api/agents", headers={"Origin": "http://localhost:3000", "Sec-Fetch-Site": "same-site"}).status_code == 200
+    assert c.get("/api/agents", headers={"Origin": "https://my.dashboard.example", "Sec-Fetch-Site": "cross-site"}).status_code == 200
+    assert c.get("/api/agents", headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}).status_code == 403

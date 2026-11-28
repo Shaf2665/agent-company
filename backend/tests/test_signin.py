@@ -204,10 +204,14 @@ def read_until(w, pred):
 
 
 def close_code(c, url, headers=LOCAL):
-    with c.websocket_connect(url, headers=headers) as w:
-        m = w.receive()
-        assert m["type"] == "websocket.close", m
-        return m["code"]
+    """The close code, whether the middleware refused before accepting (other sites) or the endpoint after."""
+    try:
+        with c.websocket_connect(url, headers=headers) as w:
+            m = w.receive()
+            assert m["type"] == "websocket.close", m
+            return m["code"]
+    except WebSocketDisconnect as e:
+        return e.code
 
 
 def test_ws_relays_and_exits(tmp_path, monkeypatch):

@@ -359,7 +359,7 @@ cd backend
 .venv\Scripts\activate
 
 # no database or server needed
-python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py -n 0
+python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py -n 0
 
 # needs MongoDB running
 $env:MONGO_URL = "mongodb://localhost:27017"

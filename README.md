@@ -234,7 +234,7 @@ docs/superpowers/     design documents and build plans for each feature
 
 ```bash
 cd backend
-python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py -n 0   # nothing else needed
+python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py -n 0   # nothing else needed
 MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py -n 0
 ```
 
@@ -264,6 +264,7 @@ MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/
 | Agent Browser can't open a page | Use a public URL or a tunnel. Some sites block server fetches; try with **Run scripts** on |
 | Remote access: the browser shows a certificate error, or nothing loads | The domain must point at this server (DNS A record) and ports 80 and 443 must be open, also in your VPS provider's firewall. Details are in `~/.agentos/logs/caddy.log` |
 | Remote access through your own proxy: **Sign in** says AgentOS refused the connection | The proxy must pass websockets on: forward the `Upgrade` and `Connection` headers (nginx: `proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade";`) |
+| "Requests from other sites are refused" without a password | Only the dashboard itself may call the API. If you serve your own front end from another address, list it in `CORS_ORIGINS` in `backend/.env` (for example `CORS_ORIGINS="http://localhost:5000"`); `*` no longer opens the API to every site |
 | Forgot the password | Run `agentos password` on the server |
 | Signing in keeps returning to the sign-in page | The sign-in cookie needs HTTPS. Open the `https://` address that `agentos status` shows (in `proxy` mode, serve your proxy over HTTPS) |
 | Tailscale: "serve" fails or mentions HTTPS | Enable HTTPS certificates for your tailnet with the link Tailscale prints, then run `agentos remote on` again. Connector machines must join the same tailnet |
