@@ -86,7 +86,8 @@ Upgrade 2: native Hermes Agent, OpenClaw and other agents; agent collaboration; 
   - Not verified: a real certificate being issued (no machine with a public IP was available), Tailscale mode, the reboot with linger, a non-root sudo user.
 - DONE 2026-11-28: Native agents, phase 1 (groundwork). Design: docs/superpowers/specs/2026-11-28-native-agents-design.md
   - Stop a running task (task sheet button, `POST /api/tasks/{id}/stop`). It kills the CLI's process tree, cancels a model call, or cancels the machine's job. The task goes back to the queue and it doesn't count as an error.
-  - Every CLI run gets its own temporary folder. Tasks fail after 3 errors in every mode; staged tasks used to retry forever.
+  - Task runs use one folder per agent, emptied before each run; chat and planning keep the shared work folder. Tasks fail after 3 errors in every mode (staged tasks used to retry forever). Moving a failed task back to the backlog gives it 3 fresh tries, and failed tasks show on the Board under Needs you.
+  - Stopping can't undo finished work: once an agent's result is being saved, Stop answers that nothing is running. A shutdown isn't treated as a stop.
   - A review needs an explicit `VERDICT: APPROVE` or `CHANGES`. Anything else used to count as approval. One miss gets another review; two go to the owner, who accepts the work or sends it back.
   - Connector jobs with no result after the timeout are freed, and late results are ignored. A restart leaves a note on the requeued tasks.
   - Antigravity gets its whole prompt (stdin, stream-json); it used to keep only the last 30,000 characters. Found on the way: `--disable-slash-commands` turns agy's plan mode off.
