@@ -22,7 +22,6 @@ EXES = {"claude_code": ["claude"], "codex": ["codex"], "copilot": ["copilot"],
 LIMIT_WORDS = ["usage limit", "rate limit", "limit reached", "hit your limit", "too many requests", "quota exceeded", "exceeded your"]
 # Model names reach the command line, and npm .cmd shims on Windows run through cmd.exe: allow plain identifiers only.
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
-ARG_PROMPT_MAX = 30000  # agy takes the prompt as an argument; Windows caps a command line near 32k characters
 WINDOW_LABELS = {"five_hour": "5-hour", "seven_day": "Weekly", "seven_day_overage_included": "Weekly incl. overage"}
 _cache = None
 
@@ -150,7 +149,10 @@ def build(vendor, exe, model, prompt):
     if vendor == "copilot":
         return [exe, "--output-format", "json", "-s"] + (["--model", m] if m else []), prompt
     if vendor == "antigravity":
-        return [exe, "--output-format", "stream-json", "--mode", "plan"] + (["--model", m] if m else []) + ["-p=" + prompt[-ARG_PROMPT_MAX:]], None
+        # the documented stdin form (one NDJSON user event): no command-line length cap, nothing for cmd.exe to parse.
+        # Never --disable-slash-commands here: agy then ignores --mode plan (it warns so), which would drop read-only.
+        return ([exe, "--output-format", "stream-json", "--input-format", "stream-json", "--mode", "plan"] + (["--model", m] if m else []),
+                json.dumps({"event": "user", "message": {"content": prompt}}) + "\n")
     if vendor == "cursor":
         return [exe, "-p", "--mode", "ask", "--trust", "--output-format", "stream-json"] + (["--model", m] if m else []), prompt
     raise ValueError(f"{vendor} cannot run as a local subscription CLI")
