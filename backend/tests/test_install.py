@@ -53,6 +53,81 @@ def test_pick_arm_and_unsupported():
     assert install.pick_mongo(FEED, "Linux", "x86_64", {"ID": "arch"}) is None
 
 
+CADDY = json.loads((Path(__file__).parent / "fixtures" / "caddy_release.json").read_text())
+
+
+def test_sslip_names():
+    assert install.sslip_name("203.0.113.5") == "203-0-113-5.sslip.io"
+    assert install.sslip_name("2a01:4f8::2") == "2a01-4f8--2.sslip.io"
+    with pytest.raises(ValueError):
+        install.sslip_name("example.com")
+
+
+def test_remote_target():
+    assert install.remote_target("tailscale") == ("tailscale", "")
+    assert install.remote_target(" Proxy ") == ("proxy", "")
+    assert install.remote_target("203.0.113.5") == ("domain", "203-0-113-5.sslip.io")
+    assert install.remote_target("Agents.Example.com") == ("domain", "agents.example.com")
+    for bad in ("https://x.com/a", "x.com/a", "two words", "", "localhost", "-bad.com"):
+        with pytest.raises(ValueError):
+            install.remote_target(bad)
+
+
+def test_caddyfile_text():
+    assert install.caddyfile("agents.example.com") == "agents.example.com {\n\treverse_proxy 127.0.0.1:8001\n}\n"
+
+
+def test_pick_caddy():
+    lin = install.pick_caddy(CADDY, "Linux", "x86_64")
+    assert lin["url"].endswith("_linux_amd64.tar.gz") and lin["checksums_url"].endswith("_checksums.txt")
+    assert lin["version"] == CADDY["tag_name"].lstrip("v") and lin["name"].endswith("_linux_amd64.tar.gz")
+    assert install.pick_caddy(CADDY, "Linux", "aarch64")["url"].endswith("_linux_arm64.tar.gz")
+    assert install.pick_caddy(CADDY, "Windows", "AMD64")["url"].endswith("_windows_amd64.zip")
+    assert install.pick_caddy(CADDY, "Linux", "mips") is None
+
+
+def test_read_remote_bad_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(install, "REMOTE_FILE", tmp_path / "remote.json")
+    assert install.read_remote() == {"mode": "off"}
+    (tmp_path / "remote.json").write_text("not json")
+    assert install.read_remote() == {"mode": "off"}
+    install.write_remote("domain", "a.example.com")
+    assert install.read_remote() == {"mode": "domain", "host": "a.example.com"}
+
+
+def test_backend_env_carries_home():
+    assert install.backend_env()["AGENTOS_HOME"] == str(install.HOME)
+
+
+def _password_home(tmp_path, monkeypatch, env=None, tty=True):
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.setattr(install, "AUTH_FILE", tmp_path / "auth.json")
+    monkeypatch.delenv("AGENTOS_PASSWORD", raising=False)
+    if env is not None:
+        monkeypatch.setenv("AGENTOS_PASSWORD", env)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: tty, raising=False)
+
+
+def test_unattended_remote_needs_password(tmp_path, monkeypatch):
+    _password_home(tmp_path, monkeypatch)
+    assert install.set_password(interactive=False) is False
+    assert not (tmp_path / "auth.json").exists()
+
+
+def test_password_too_short(tmp_path, monkeypatch):
+    _password_home(tmp_path, monkeypatch, env="short")
+    assert install.set_password(interactive=False) is False
+    assert not (tmp_path / "auth.json").exists()
+
+
+def test_password_from_env_is_written(tmp_path, monkeypatch):
+    _password_home(tmp_path, monkeypatch, env="long-enough-password")
+    assert install.set_password(interactive=False) is True
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import auth
+    assert auth.Auth(tmp_path).check_password("long-enough-password", "1.1.1.1") == (True, 0)
+
+
 def test_files_hash_changes_with_content(tmp_path):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.js").write_text("one")
