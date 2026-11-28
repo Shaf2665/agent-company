@@ -455,7 +455,12 @@ def backend_deps(with_emergent):
     run([str(VENV_PY), "-m", "pip", "install", "-q", "--upgrade", "pip"], quiet=True)
     for req in reqs:
         extra = ["--extra-index-url", PIP_INDEX] if req.name == "requirements-emergent.txt" else []
-        if not run([str(VENV_PY), "-m", "pip", "install", "-q", "-r", req.name] + extra, cwd=BACKEND):
+        cmd = [str(VENV_PY), "-m", "pip", "install", "-q", "-r", req.name] + extra
+        ok = run(cmd, cwd=BACKEND)
+        if not ok:
+            say("   Retrying once (a download may have dropped)...")
+            ok = run(cmd, cwd=BACKEND)
+        if not ok:
             fail(f"Installing {req.name} failed. The message above says why (often: no internet connection).")
     stamp.write_text(want)
     say("   Ready.")
