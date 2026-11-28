@@ -13,7 +13,7 @@ import tempfile
 import time
 from collections import deque
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1}
 MIN_PASSWORD = 10
@@ -167,6 +167,16 @@ def shared():
 
 LOGIN_ROUTES = ("/api/auth/login", "/api/auth/status", "/api/auth/logout")
 CROSS_SITE = "Requests from other sites are refused"
+UNKNOWN_HOST = "AgentOS answers only on localhost until a password is set (agentos password)"
+LOOPBACK = ("localhost", "127.0.0.1", "::1")
+
+
+def loopback_host(hostport):
+    """True for localhost, 127.0.0.1 or [::1], with or without a port."""
+    try:
+        return bool(hostport) and urlsplit("//" + hostport).hostname in LOOPBACK
+    except ValueError:
+        return False
 
 
 def _header(scope, name):
@@ -205,8 +215,13 @@ def cross_site(scope):
 def allowed(a, scope):
     """None when the request may pass, else the reason it is refused. Only /api is protected: the dashboard files hold no data."""
     path = scope.get("path", "")
-    if not path.startswith("/api/") or not a.required() or path == "/api/":
+    if not path.startswith("/api/") or path == "/api/":
         return None
+    if not a.required():
+        # DNS rebinding: a hostile page whose own name resolves to 127.0.0.1 is "same-origin" with us; its Host gives it away.
+        # Safe because AgentOS binds 127.0.0.1 and every remote mode needs a password. No Host at all: not a browser.
+        host = _header(scope, b"host")
+        return None if not host or loopback_host(host) else UNKNOWN_HOST
     if a.locked():
         return None if path == "/api/auth/status" else "AgentOS has no usable password. Run: agentos password"
     parts = path.split("/")  # /api/browser/p/<key>/<pid>/<file...>
@@ -235,10 +250,11 @@ class AuthMiddleware:
         reason = allowed(self.auth, scope) if scope["type"] in ("http", "websocket") else None
         if reason is None:
             return await self.app(scope, receive, send)
+        refused = reason in (CROSS_SITE, UNKNOWN_HOST)
         if scope["type"] == "websocket":
-            return await send({"type": "websocket.close", "code": 4401})
+            return await send({"type": "websocket.close", "code": 4403 if refused else 4401})
         body = json.dumps({"detail": reason}).encode()
-        await send({"type": "http.response.start", "status": 403 if reason == CROSS_SITE else 401,
+        await send({"type": "http.response.start", "status": 403 if refused else 401,
                     "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
         await send({"type": "http.response.body", "body": body})
 
