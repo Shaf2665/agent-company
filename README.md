@@ -33,7 +33,7 @@ The installer:
 5. offers a desktop shortcut and start on login;
 6. starts AgentOS at <http://localhost:8001>.
 
-Day to day, use the **AgentOS shortcut**, or these commands in the project folder (`agentos.cmd` on Windows, `./agentos` on Linux):
+Day to day, use the **AgentOS shortcut**, or the `agentos` command in the project folder (`~/agent-company` unless you chose another). Type it as `.\agentos start` in Windows PowerShell, `agentos start` in Command Prompt, and `./agentos start` on Linux.
 
 | Command | What it does |
 |---|---|
@@ -43,6 +43,8 @@ Day to day, use the **AgentOS shortcut**, or these commands in the project folde
 | `agentos update` | Get the latest version; reinstall and rebuild only what changed |
 | `agentos autostart on` / `off` | Start AgentOS when you log in |
 | `agentos install` | Run the setup again (safe to repeat) |
+
+**Uninstall:** run `agentos autostart off` and `agentos stop`, delete the AgentOS shortcuts, then delete the project folder and `~/.agentos` (which holds the database).
 
 Used AgentOS before with Docker? Your data is in the `agentos-mongo` container: start Docker and add `--docker` to keep using it.
 
@@ -205,7 +207,7 @@ docs/superpowers/     design documents and build plans for each feature
 
 ```bash
 cd backend
-python -m pytest tests/test_cli.py tests/test_graph.py tests/test_storage_local.py -n 0      # nothing else needed
+python -m pytest tests/test_install.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py -n 0   # nothing else needed
 MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py -n 0
 ```
 

@@ -98,7 +98,13 @@ To do every step yourself, see `README.md` section 3.
 
 Use the **AgentOS shortcut** on the desktop or in the Start menu (the applications menu on Linux). It starts AgentOS in the background and opens your browser. If AgentOS is already running, it just opens the browser.
 
-Or use the `agentos` command in the project folder: `agentos.cmd` on Windows, `./agentos` on Linux.
+Or use the `agentos` command in the project folder (`~/agent-company`, which is `C:\Users\<you>\agent-company` on Windows, unless you chose another):
+
+```powershell
+cd ~/agent-company
+.\agentos status        # Windows PowerShell (in Command Prompt: agentos status)
+./agentos status        # Linux
+```
 
 | Command | What it does |
 |---|---|
@@ -110,6 +116,18 @@ Or use the `agentos` command in the project folder: `agentos.cmd` on Windows, `.
 | `agentos autostart on` / `off` | Start AgentOS when you log in (Windows Startup folder; a systemd user service on Linux) |
 
 AgentOS always runs at <http://localhost:8001>. Logs are in `~/.agentos/logs/`.
+
+### Updating
+
+Run `agentos update`. It downloads the latest version, reinstalls only what changed, rebuilds the dashboard if needed, and restarts AgentOS if it was running in the background. Your company, projects and memory are kept.
+
+### Uninstalling
+
+1. `agentos autostart off`, then `agentos stop`.
+2. Delete the AgentOS shortcuts (desktop and Start menu on Windows; `~/.local/share/applications/agentos.desktop` on Linux).
+3. Delete the project folder (`~/agent-company`) and `~/.agentos`. The second one holds the database, so this deletes your company's data.
+
+Python, Node.js and Git stay installed; remove them with winget or your package manager if you no longer need them.
 
 The first time memory is used, the backend downloads a small search model (about 100 MB), so it needs internet once.
 
@@ -292,7 +310,7 @@ cd backend
 .venv\Scripts\activate
 
 # no database or server needed
-python -m pytest tests/test_cli.py tests/test_graph.py tests/test_storage_local.py -n 0
+python -m pytest tests/test_install.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py -n 0
 
 # needs MongoDB running
 $env:MONGO_URL = "mongodb://localhost:27017"

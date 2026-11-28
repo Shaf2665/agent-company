@@ -8,7 +8,7 @@
     agentos update               get the latest version and rebuild what changed
     agentos autostart on|off     start AgentOS when you log in
 
-`agentos` is agentos.cmd on Windows and ./agentos on Linux; `python install.py <command>` works everywhere.
+Type `agentos` as .\agentos in Windows PowerShell and ./agentos on Linux; `python install.py <command>` works everywhere.
 Options: --background, --no-browser, --dev (dashboard dev server on :3000), --docker (MongoDB in Docker),
 --with-emergent (built-in Emergent models), --no-env (leave backend/.env to you), --yes (accept every default).
 """
@@ -40,6 +40,7 @@ MONGOD = MONGO_HOME / "bin" / ("mongod.exe" if WIN else "mongod")
 BUILD = FRONTEND / "build"
 PORT, MONGO_PORT = 8001, 27017
 URL = f"http://localhost:{PORT}"
+CMD = ".\\agentos" if WIN else "./agentos"  # how to type the command in this folder (PowerShell needs the .\)
 DOCKER_MONGO = "agentos-mongo"
 PIP_INDEX = "https://d33sy5i8bnduwe.cloudfront.net/simple/"  # hosts the optional emergentintegrations package
 MONGO_FEED = "https://downloads.mongodb.org/current.json"
@@ -161,7 +162,7 @@ def files_hash(paths):
         for f in sorted(p.rglob("*") if p.is_dir() else [p]):
             if f.is_file():
                 h.update(str(f.relative_to(p.parent)).replace("\\", "/").encode())
-                h.update(f.read_bytes())
+                h.update(f.read_bytes().replace(b"\r\n", b"\n"))  # git may rewrite line endings on checkout
     return h.hexdigest()
 
 
@@ -626,7 +627,7 @@ def cmd_install(a):
         a.background = True
         cmd_start(a)
     else:
-        say(f"\nStart it later with the AgentOS shortcut, or:  {'agentos.cmd' if WIN else './agentos'} start")
+        say(f"\nStart it later with the AgentOS shortcut, or:  {CMD} start")
 
 
 def backend_cmd():
@@ -636,7 +637,7 @@ def backend_cmd():
 def cmd_start(a):
     refresh_path()
     if not VENV_PY.exists():
-        fail(f"AgentOS is not installed yet. Run:  {'agentos.cmd' if WIN else './agentos'} install")
+        fail(f"AgentOS is not installed yet. Run:  {CMD} install")
     if not (BACKEND / ".env").exists() and not os.environ.get("MONGO_URL"):
         fail("backend/.env is missing. Run the install again, or create it as described in guide.md.")
     if not a.dev and not (BUILD / "index.html").exists():
@@ -654,7 +655,7 @@ def cmd_start(a):
         if not wait_for(api_up, 90):
             fail(f"The backend did not start. See {LOGS / 'backend.log'}")
         say(f"AgentOS is running at {URL}")
-        say(f"Stop it with:  {'agentos.cmd' if WIN else './agentos'} stop")
+        say(f"Stop it with:  {CMD} stop")
         if not a.no_browser:
             webbrowser.open(URL)
         return
