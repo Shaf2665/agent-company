@@ -66,7 +66,20 @@ Upgrade 2: native Hermes Agent, OpenClaw and other agents; agent collaboration; 
   - Shortcuts (Start menu + desktop, .desktop file) and start on login (Windows Startup folder; systemd user service with the user's PATH, or XDG autostart).
   - Verified on this Windows machine: full install (2 min 39 s fresh, 13 s repeat), install.cmd/agentos.cmd, background start, stop, status, update, autostart on/off, dev mode, the dashboard and deep links served from :8001, 106 tests. Verified in clean Ubuntu 24.04 and Rocky Linux 9 containers (as root, no systemd, no desktop): install.sh from nothing (apt/dnf, NodeSource Node 22, python3.12 side package on Rocky), MongoDB download and checksum, start, stop, restart, repeat install. Fixed on the way: root without sudo, curl vs curl-minimal on RHEL, /dev/tty in containers.
   - Not verified: the real one-liners (they fetch main from GitHub), a non-root user with sudo, prompts through curl | bash, systemd start on login and the Linux desktop shortcut, the winget path in bootstrap.ps1, the Visual C++ runtime install, a clean Windows machine. The Windows MongoDB download is checked by zip CRC only (one file is fetched by range, so the archive's SHA-256 cannot be checked).
-- P1: auth/multi-user (Emergent-managed) if shared beyond owner
+- DONE 2026-11-28: Remote access (run AgentOS on a VPS, open it from anywhere). Design: docs/superpowers/specs/2026-11-28-remote-access-design.md
+  - `agentos remote on|off` and `agentos password`. Targets: a domain (Caddy downloaded from GitHub releases, SHA-512 checked, free certificates), a public IP (as `a-b-c-d.sslip.io`), `tailscale` (`tailscale serve`), or `proxy` (the owner's own nginx/Cloudflare). Unattended: `--yes --remote <target>` with `AGENTOS_PASSWORD`; it refuses without a password.
+  - backend/auth.py (standard library only): scrypt password hash in ~/.agentos/auth.json and an HMAC-signed 30-day cookie (HttpOnly, Secure, SameSite=Strict). Throttling: 5 free tries per address, then 1 min doubling to 1 h, plus a global 100 failures per hour. A raw ASGI middleware protects every /api route while a password exists, with no 127.0.0.1 exception. Public: /api/, /api/auth/*, and the token-checked /api/connector/* (not /api/connector/script).
+  - While a password is set: CORS is off, /docs and /openapi.json are off, file downloads carry `CSP: sandbox`, and Agent Browser pages carry a CSP sandbox, so scripts and the dashboard's origin are never granted together (Inspect works with scripts off). Review screenshots use an in-memory token that opens only /api/browser/project/*.
+  - Dashboard: sign-in page, 401 → sign-in, Settings → Sign out, Browser switches made exclusive in remote mode.
+  - Linux: autostart plus `loginctl enable-linger` so it survives a reboot; setcap for ports 80/443; ufw rule. Windows: starts at login (documented).
+  - Also: a failed package download is retried once during install.
+  - Verified:
+    - 32 new unit tests (98 total without a database).
+    - In a real browser: sign-in, wrong password, sign out, the toggles, and an iframe asking for allow-same-origin + allow-scripts being sealed by the header.
+    - Windows `remote on/off` in proxy mode.
+    - A clean Ubuntu 24.04 container: unattended install with `--remote <ip>`, Caddy download/checksum/start, Caddy routing for the sslip name, 401/200 by cookie, stop, remote off.
+  - Not verified: a real certificate being issued (no machine with a public IP was available), Tailscale mode, the reboot with linger, a non-root sudo user.
+- P1: multi-user accounts (the single-owner login exists since 2026-11-28)
 - P1: let `cli` agents work in a real project folder with file edits behind owner approval (today they answer with text only)
 - P2: Hermes, OpenClaw, OpenCode, Aider as local `cli` runtimes once each has a verified read-only mode
 - P2: email notifications for escalations; agent evaluation scoring trends; drag-and-drop Kanban

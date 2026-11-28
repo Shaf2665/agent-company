@@ -110,7 +110,8 @@ Rules:
 
 ## 5. Engineering rules (non-negotiable)
 
-- All backend routes are prefixed with `/api`. The backend binds `0.0.0.0:8001`.
+- All backend routes are prefixed with `/api`. The backend binds `127.0.0.1:8001`; other devices reach it only through `agentos remote on` (Caddy for a domain or IP, `tailscale serve`, or the owner's own proxy).
+- **Remote access login (`backend/auth.py`, standard library only):** the login is on whenever `~/.agentos/auth.json` exists (`AGENTOS_HOME` moves it; `install.py` passes it to the backend). `remote.json` only drives the HTTPS plumbing and never switches the login. An unreadable `auth.json` locks the API. There is **no exception for 127.0.0.1**, because Caddy and Tailscale connect from there. The only public `/api` paths are `/api/`, `/api/auth/*` and the token-checked `/api/connector/*`, except `/api/connector/script`. A new route is protected by default; never add it to the public list unless it checks its own credential. While a password is set, CORS is off, and Agent Browser responses carry a CSP sandbox, so scripts and the dashboard's origin are never granted together.
 - **Configuration comes only from env vars.** Use `MONGO_URL`, `DB_NAME` and `EMERGENT_LLM_KEY` (optional; the built-in models also need `requirements-emergent.txt`), plus `GITHUB_TOKEN`. Optional: `AGENTOS_CLI_TIMEOUT`, `AGENTOS_WORKDIR`, `AGENTOS_DATA_DIR`, `AGENTOS_HOME`. Installation and running are `install.py` (the `agentos` command): it serves the built dashboard from the backend on one port, so `/api` and the pages share an origin. Keep `install.py` standard-library only: it runs before any package is installed. Never hardcode URLs or keys, and never put defaults on required config.
 - Frontend packages: **yarn only**, never npm. Python packages: `pip install x && pip freeze > requirements.txt`.
 - Never return Mongo `_id` (projection `{"_id": 0}`). Timestamps are UTC ISO strings (`datetime.now(timezone.utc)`).

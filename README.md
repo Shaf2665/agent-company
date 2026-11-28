@@ -42,11 +42,36 @@ Day to day, use the **AgentOS shortcut**, or the `agentos` command in the projec
 | `agentos status` | What is running, and which coding agents were found |
 | `agentos update` | Get the latest version; reinstall and rebuild only what changed |
 | `agentos autostart on` / `off` | Start AgentOS when you log in |
+| `agentos remote on` / `off` | Open AgentOS to your other devices with HTTPS and a password, or close it again ([below](#run-it-on-a-vps-open-it-from-anywhere)) |
+| `agentos password` | Set or change the owner's password (signs out every browser) |
 | `agentos install` | Run the setup again (safe to repeat) |
 
 **Uninstall:** run `agentos autostart off` and `agentos stop`, delete the AgentOS shortcuts, then delete the project folder and `~/.agentos` (which holds the database).
 
 Used AgentOS before with Docker? Your data is in the `agentos-mongo` container: start Docker and add `--docker` to keep using it.
+
+### Run it on a VPS (open it from anywhere)
+
+AgentOS can run on a server that is always on, and you open the dashboard from your laptop or phone. Turn it on during install, or later:
+
+```bash
+./agentos remote on
+```
+
+It asks where AgentOS will be reached and sets a password. Other devices must sign in with that password; on the server itself nothing else changes. Choose one:
+
+| You type | What you get |
+|---|---|
+| a domain, e.g. `agents.example.com` | HTTPS with a free certificate that renews itself (AgentOS downloads [Caddy](https://caddyserver.com) to do this). Point the domain's DNS A record at the server first. |
+| the server's public IP, e.g. `203.0.113.5` | The same, using the free name `203-0-113-5.sslip.io`, so you get real HTTPS without buying a domain |
+| `tailscale` | Reachable only from your own devices on your [Tailscale](https://tailscale.com) network, with HTTPS from Tailscale. Nothing is opened to the internet |
+| `proxy` | You already run nginx, Cloudflare or similar: AgentOS adds the password and you point your proxy at `http://127.0.0.1:8001` (serve it over HTTPS) |
+
+For a domain or IP, also allow ports 80 and 443 in your VPS provider's firewall. On Linux the installer asks once for `sudo` to let Caddy use those ports, to open them in `ufw`, and to start AgentOS after a reboot without anyone logging in.
+
+**Unattended setup** (cloud-init, scripts): `AGENTOS_PASSWORD='a long password' ./agentos install --yes --remote agents.example.com`. Without a password it refuses to turn remote access on.
+
+`agentos password` changes the password and signs out every browser. `agentos remote off` closes remote access again and offers to remove the password.
 
 ---
 
@@ -179,13 +204,14 @@ Shared Brain pushes write into each CLI's native config inside marked `agentos` 
 
 ## 7. Project structure
 ```
-install.py   setup and the agentos command (install, start, stop, status, update, autostart)
+install.py   setup and the agentos command (install, start, stop, status, update, autostart, remote, password)
 agentos, agentos.cmd, install.sh, install.cmd   short launchers for it
 scripts/bootstrap.sh, scripts/bootstrap.ps1     one-line installers (install Python, Node.js and Git when missing)
 guide.md     setup and user guide
 design.md    architecture, design system and how to extend
 backend/
   server.py           API: workspace, onboarding, agents, projects, tasks, chat, approvals, requirements
+  auth.py             the owner's password for remote access: sign-in cookie, guess throttling, API protection
   engine.py           orchestrator: scheduling, task runs, review, quotas and cooldown, prompts
   loop.py             requirement loop: owner → CEO → project manager → team
   cli.py              subscription CLIs on this machine: detection, read-only commands, usage limits
@@ -207,7 +233,7 @@ docs/superpowers/     design documents and build plans for each feature
 
 ```bash
 cd backend
-python -m pytest tests/test_install.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py -n 0   # nothing else needed
+python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py -n 0   # nothing else needed
 MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py -n 0
 ```
 
@@ -232,9 +258,14 @@ MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/
 | Pull requests not created | Add `GITHUB_TOKEN`, set the project's GitHub URL (Project → Git), and make sure the repo has at least one commit |
 | Connector shows offline | Check the `--server` URL and token. The machine must reach the server over HTTPS |
 | Agent Browser can't open a page | Use a public URL or a tunnel. Some sites block server fetches; try with **Run scripts** on |
+| Remote access: the browser shows a certificate error, or nothing loads | The domain must point at this server (DNS A record) and ports 80 and 443 must be open, also in your VPS provider's firewall. Details are in `~/.agentos/logs/caddy.log` |
+| Forgot the password | Run `agentos password` on the server |
+| Signing in keeps returning to the sign-in page | The sign-in cookie needs HTTPS. Open the `https://` address that `agentos status` shows (in `proxy` mode, serve your proxy over HTTPS) |
+| Tailscale: "serve" fails or mentions HTTPS | Enable HTTPS certificates for your tailnet with the link Tailscale prints, then run `agentos remote on` again. Connector machines must join the same tailnet |
 
 ## Security notes
-- AgentOS is a **single-owner workspace with no login**, and it can start coding agents on the machine it runs on. Keep it on `localhost`; don't expose it without putting authentication in front of it.
+- AgentOS is a **single-owner workspace**, and it can start coding agents on the machine it runs on. On your own computer it has no login and listens only on `localhost`. To open it to other devices, use `agentos remote on`: it sets an owner password (stored as a scrypt hash), serves HTTPS, and refuses every API request without a valid sign-in, including requests from the server itself. Don't expose port 8001 any other way.
+- With a password set, pages shown in the Agent Browser are sealed off from the dashboard: a page that runs scripts can't use your sign-in. Wrong passwords are slowed down, and `agentos password` signs out every browser.
 - Agents on a subscription CLI run in a read-only mode: they cannot write files or run commands on your machine.
 - Personal "About me" facts go only to a CEO that runs on this machine. They are never written into CLI config files or sent to a connector.
 - Provider API keys are stored on your server and never returned by the API. MCP server credentials are synced to your own machines only.
