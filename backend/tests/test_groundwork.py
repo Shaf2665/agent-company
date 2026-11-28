@@ -122,3 +122,51 @@ def test_recover_requeues_with_a_checkpoint(monkeypatch, tmp_path):
         assert (await w.db.agents.find_one({"id": "dev"}))["status"] == "idle"
         assert t2["status"] == "in_progress" and "t2" in w.engine.running
     run(body, monkeypatch, tmp_path)
+
+
+# ---------- Task 4: a review needs an explicit verdict ----------
+def _reviewer(monkeypatch, w, replies):
+    async def fake(agent, system, prompt, images=None):
+        if "Review this deliverable" in prompt:
+            return replies.pop(0)
+        return "Done.\nSUMMARY: done"
+    monkeypatch.setattr(w.engine, "agent_complete", fake)
+
+
+def test_review_without_a_verdict_is_escalated(monkeypatch, tmp_path):
+    async def body(w):
+        _reviewer(monkeypatch, w, ["looks good to me", "yes, nice work"])
+        await add_task(w, "t1", "Build it")
+
+        async def blocked():
+            return (await task(w, "t1"))["status"] in ("blocked", "done")
+        assert await w.settle(blocked, turns=120)
+        assert (await task(w, "t1"))["status"] == "blocked"
+        assert await w.db.approvals.count_documents({"type": "escalation", "task_id": "t1", "status": "pending"}) == 1
+    run(body, monkeypatch, tmp_path)
+
+
+def test_one_missing_verdict_gets_another_review(monkeypatch, tmp_path):
+    async def body(w):
+        _reviewer(monkeypatch, w, ["looks good", "VERDICT: APPROVE\n- fine now"])
+        await add_task(w, "t1", "Build it")
+
+        async def done():
+            return (await task(w, "t1"))["status"] in ("blocked", "done")
+        assert await w.settle(done, turns=120)
+        t = await task(w, "t1")
+        assert t["status"] == "done" and any("No verdict" in c["text"] for c in t["checkpoints"])
+    run(body, monkeypatch, tmp_path)
+
+
+def test_owner_decides_a_review_without_verdict(monkeypatch, tmp_path):
+    async def body(w):
+        await add_task(w, "t1", "Build it", status="blocked", author_id="dev")
+        await add_task(w, "t2", "Build that", status="blocked", author_id="dev")
+        await w.engine.resolve_no_verdict("t1", True, "fine")
+        await w.engine.resolve_no_verdict("t2", False, "fix the header")
+        t1, t2 = await task(w, "t1"), await task(w, "t2")
+        assert t1["status"] == "done" and t1["assignee_id"] == "dev"
+        assert t2["status"] == "assigned" and t2["assignee_id"] == "dev" and t2["review_rounds"] == 1
+        assert "fix the header" in t2["checkpoints"][-1]["text"]
+    run(body, monkeypatch, tmp_path)

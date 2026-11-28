@@ -939,6 +939,8 @@ async def decide(apid: str, body: DecideIn):
                                      body.note or "Owner requested changes.", st["role"], 3, "owner")
     elif ap["type"] == "complete" and approved:
         await db.projects.update_one({"id": p["id"]}, {"$set": {"status": "completed", "completed_at": iso()}})
+    elif ap["type"] == "escalation" and ap.get("reason") == "no_verdict":  # the owner stands in for a reviewer who gave no verdict
+        await engine.resolve_no_verdict(ap["task_id"], approved, body.note)
     elif ap["type"] == "escalation":
         await db.tasks.update_one({"id": ap["task_id"]}, {"$set": {"status": "backlog", "assignee_id": None},
                                                           "$push": {"checkpoints": {"at": iso(), "kind": "owner", "by": "Owner",

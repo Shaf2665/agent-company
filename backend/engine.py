@@ -396,6 +396,13 @@ async def system_for(agent):
 
 MEM_PINNED, MEM_RELEVANT, MEM_CHARS = 8, 10, 400
 RECALL_RE = re.compile(r"^\s*RECALL:\s*(\S.*)$", re.M)  # a recall request on any line, not only the first
+VERDICT_RE = re.compile(r"VERDICT:\s*(APPROVE|CHANGES)", re.I)
+
+
+def verdict(out):
+    """'approve', 'changes', or None when the reviewer gave no explicit verdict (never read as approval)."""
+    m = VERDICT_RE.search(out or "")
+    return m.group(1).lower() if m else None
 
 
 async def relevant_memory(project_id, query):
@@ -642,7 +649,25 @@ async def finalize(task_id, agent_id, mode, out):
         await post_message(ch, "agent", agent_id, f"Finished **{task['title']}**.{tail}\n\n{out[:500]}{'…' if len(out) > 500 else ''}", {"task_id": task_id})
         await activity("complete", f"{agent['name']} completed \"{task['title']}\"", agent_id, pid)
     else:
-        approve = "VERDICT: CHANGES" not in out.upper() or task.get("review_rounds", 0) >= 2
+        v = verdict(out)
+        if v is None:  # no explicit verdict: ask for another review once, then the owner decides
+            note = {"at": iso(), "kind": "review", "by": agent["name"], "text": f"No verdict given, so this review does not count:\n{out[:800]}"}
+            if not task.get("verdict_misses"):
+                await db.tasks.update_one({"id": task_id}, {"$set": {"status": "review", "assignee_id": None, "verdict_misses": 1},
+                                                             "$push": {"checkpoints": note}})
+                await activity("review", f"{agent['name']}'s review of \"{task['title']}\" gave no verdict; asking for another review", agent_id, pid)
+            else:
+                q = f"Two reviews of \"{task['title']}\" gave no verdict (APPROVE or CHANGES). Check the work and decide."
+                await db.tasks.update_one({"id": task_id}, {"$set": {"status": "blocked", "verdict_misses": 0},
+                                                             "$push": {"checkpoints": {"$each": [note, {"at": iso(), "kind": "escalation", "by": "Orchestrator", "text": q}]}}})
+                await db.approvals.insert_one({"id": uid(), "type": "escalation", "reason": "no_verdict", "project_id": pid, "task_id": task_id,
+                                               "title": f"Review of \"{task['title'][:60]}\" needs your decision",
+                                               "detail": q + " Approve to accept the work as it is; decline (with a note) to send it back to its author.",
+                                               "requested_by": agent_id, "status": "pending", "created_at": iso()})
+                await activity("escalation", q, agent_id, pid)
+            return
+        approve = v == "approve" or task.get("review_rounds", 0) >= 2
+        await db.tasks.update_one({"id": task_id}, {"$set": {"verdict_misses": 0}})
         author = await db.agents.find_one({"id": task.get("author_id")}, {"_id": 0, "name": 1, "id": 1}) or {}
         note = {"at": iso(), "kind": "review", "by": agent["name"], "text": out[:1500]}
         await db.agents.update_one({"id": agent_id}, {"$inc": {"stats.reviews": 1}})
@@ -766,6 +791,21 @@ async def ceo_triage(task, agent, question, ch):
     await post_message(ch, "agent", c["id"], f"@{agent['name']} I decided your question on **{task['title']}**: {decision[:500]}")
     await activity("ceo", f"CEO {c['name']} resolved an escalation from {agent['name']}", c["id"], task["project_id"])
     return True
+
+
+async def resolve_no_verdict(task_id, approved, note=None):
+    """The owner decides a review that got no verdict: approve accepts the work, decline sends it back to its author."""
+    t = await db.tasks.find_one({"id": task_id}, {"_id": 0}) or {}
+    cp = {"at": iso(), "kind": "review", "by": "Owner", "text": f"Owner {'approved' if approved else 'asked for changes'}: {note or 'no notes'}"}
+    if approved:
+        await db.tasks.update_one({"id": task_id}, {"$set": {"status": "done", "completed_at": iso(), "assignee_id": t.get("author_id")},
+                                                    "$push": {"checkpoints": cp}})
+        if t.get("role") in REVIEWED_ROLES:
+            asyncio.create_task(open_pr(task_id, auto=True))
+        await check_stage(t["project_id"])
+    else:
+        await db.tasks.update_one({"id": task_id}, {"$set": {"status": "assigned", "assignee_id": t.get("author_id"), "assign_reason": "rework after owner review"},
+                                                    "$push": {"checkpoints": cp}, "$inc": {"review_rounds": 1}})
 
 
 async def check_stage(pid):
