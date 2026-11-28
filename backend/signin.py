@@ -231,8 +231,9 @@ def open_session(vendor):
 
 
 def origin_ok(scope):
-    """The handshake must come from the dashboard's own page: Origin equals Host (or the proxy's X-Forwarded-Host),
-    or both are this machine (the development server on :3000 talking to :8001)."""
+    """The handshake must come from the dashboard's own page: Origin equals Host (or the proxy's X-Forwarded-Host), or
+    the browser says same-origin (a proxy that rewrites Host), or it is the dev server that `agentos start --dev` names.
+    Any other page on this machine (an app an agent built, on localhost:3000) is refused."""
     origin = auth._header(scope, b"origin")
     if not origin:
         return False
@@ -243,7 +244,9 @@ def origin_ok(scope):
     host = auth._header(scope, b"host")
     if netloc and netloc in (host, auth._header(scope, b"x-forwarded-host")):
         return True
-    return auth.loopback_host(netloc) and auth.loopback_host(host)
+    if auth._header(scope, b"sec-fetch-site") == "same-origin":  # set by the browser; page script cannot forge it
+        return True
+    return origin == os.environ.get("AGENTOS_DEV_ORIGIN") and auth.loopback_host(host)
 
 
 def router():

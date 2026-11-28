@@ -229,6 +229,7 @@ def test_ws_foreign_origin(tmp_path, monkeypatch):
 
 
 def test_dev_server_origin_accepted(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTOS_DEV_ORIGIN", "http://localhost:3000")  # set by agentos start --dev
     c = client(tmp_path, monkeypatch)
     with c.websocket_connect("/api/cli/signin/codex", headers={**HOST, "origin": "http://localhost:3000"}) as w:
         read_until(w, lambda o, t: "ready" in o)
@@ -312,3 +313,24 @@ def test_ctrl_c_reaches_program():
     s.write(b"\x03")
     assert wait_for(lambda: s.exit_code is not None, 10), text(s)
     assert "KeyboardInterrupt" in text(s)
+
+
+def test_other_localhost_port_refused(tmp_path, monkeypatch):
+    # an app an agent built, running on localhost:3000, must not drive a sign-in on an install without a password
+    monkeypatch.delenv("AGENTOS_DEV_ORIGIN", raising=False)
+    c = client(tmp_path, monkeypatch)
+    for origin in ("http://localhost:3000", "http://localhost:5173", "http://127.0.0.1:9000"):
+        assert close_code(c, "/api/cli/signin/codex", {**HOST, "origin": origin}) == 4403, origin
+    monkeypatch.setenv("AGENTOS_DEV_ORIGIN", "http://localhost:3000")
+    assert close_code(c, "/api/cli/signin/codex", {**HOST, "origin": "http://localhost:5173"}) == 4403
+
+
+def test_proxy_that_rewrites_host_is_accepted(tmp_path, monkeypatch):
+    # nginx's proxy_pass sends Host: 127.0.0.1:8001; the browser's Sec-Fetch-Site still says same-origin
+    c = client(tmp_path, monkeypatch)
+    hdr = {"host": "127.0.0.1:8001", "origin": "https://agents.example.com", "sec-fetch-site": "same-origin"}
+    with c.websocket_connect("/api/cli/signin/codex", headers=hdr) as w:
+        read_until(w, lambda o, t: "ready" in o)
+    signin.CURRENT.kill()
+    signin.CURRENT = None
+    assert close_code(c, "/api/cli/signin/codex", {**hdr, "sec-fetch-site": "same-site"}) == 4403

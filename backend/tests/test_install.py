@@ -215,3 +215,22 @@ def test_offer_signin_skips_without_backend(monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "signin", None)  # import fails, as when backend files are missing
     assert install.offer_signin(False) == []
     assert "skipped" in capsys.readouterr().out.lower()
+
+
+def test_backend_env_names_the_dev_server_only_in_dev_mode():
+    assert install.backend_env(dev=True)["AGENTOS_DEV_ORIGIN"] == "http://localhost:3000"
+    assert "AGENTOS_DEV_ORIGIN" not in install.backend_env()
+
+
+def test_offer_signin_survives_ctrl_c(monkeypatch):
+    # Ctrl+C cancels the agent's sign-in; the console sends it to the installer too, which must carry on
+    import cli
+    import signin
+    monkeypatch.setattr(cli, "_which", lambda v: "/bin/codex" if v == "codex" else None)
+    monkeypatch.setattr(signin, "status", lambda v: "signed_out")
+    monkeypatch.setattr(install, "ask", lambda q, d=True: True)
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(install.subprocess, "run", interrupted)
+    assert install.offer_signin(True) == ["OpenAI Codex"]

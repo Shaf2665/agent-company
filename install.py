@@ -431,9 +431,14 @@ def auth_module():
     return auth
 
 
-def backend_env():
-    """The backend finds the password and remote settings through AGENTOS_HOME, like this installer does."""
-    return {**os.environ, "AGENTOS_HOME": str(HOME)}
+def backend_env(dev=False):
+    """The backend finds the password and remote settings through AGENTOS_HOME, like this installer does.
+    In --dev mode it also learns the dev server's address: the only other page allowed to open an agent sign-in."""
+    env = {**os.environ, "AGENTOS_HOME": str(HOME)}
+    env.pop("AGENTOS_DEV_ORIGIN", None)
+    if dev:
+        env["AGENTOS_DEV_ORIGIN"] = "http://localhost:3000"
+    return env
 
 
 def read_remote():
@@ -926,7 +931,10 @@ def offer_signin(interactive):
         label = catalog.VENDORS[vendor]["label"]
         argv, env = signin.command(vendor)
         if interactive and ask(f"Sign in to {label} now?", True):
-            subprocess.run(argv, env={**os.environ, **env})
+            try:
+                subprocess.run(argv, env={**os.environ, **env})
+            except KeyboardInterrupt:  # Ctrl+C cancels the sign-in; the console sends it to us too
+                say("")
             if signin.status(vendor) != "signed_out":
                 continue
         left.append(label)
@@ -1003,7 +1011,7 @@ def cmd_start(a):
     api = web = None
     try:
         step("Starting")
-        api = subprocess.Popen(backend_cmd(), cwd=BACKEND, env=backend_env())
+        api = subprocess.Popen(backend_cmd(), cwd=BACKEND, env=backend_env(a.dev))
         remember("backend", api)
         if not wait_for(lambda: api_up() or api.poll() is not None, 90) or api.poll() is not None:
             fail("The backend did not start. Its message is shown above.")
