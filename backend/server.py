@@ -21,6 +21,7 @@ ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
 import auth  # noqa: E402
+import signin  # noqa: E402
 import engine  # noqa: E402
 import cli  # noqa: E402
 import memory  # noqa: E402
@@ -1121,6 +1122,7 @@ async def connector_result(body: ResultIn):
 
 app.include_router(api)
 app.include_router(auth.routes(AUTH))
+app.include_router(signin.router())  # agent sign-in: GET /api/cli/auth, WS /api/cli/signin/{vendor}
 from ext import router as ext_router  # noqa: E402
 app.include_router(ext_router)
 from browser import router as browser_router  # noqa: E402

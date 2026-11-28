@@ -431,9 +431,14 @@ def auth_module():
     return auth
 
 
-def backend_env():
-    """The backend finds the password and remote settings through AGENTOS_HOME, like this installer does."""
-    return {**os.environ, "AGENTOS_HOME": str(HOME)}
+def backend_env(dev=False):
+    """The backend finds the password and remote settings through AGENTOS_HOME, like this installer does.
+    In --dev mode it also learns the dev server's address: the only other page allowed to open an agent sign-in."""
+    env = {**os.environ, "AGENTOS_HOME": str(HOME)}
+    env.pop("AGENTOS_DEV_ORIGIN", None)
+    if dev:
+        env["AGENTOS_DEV_ORIGIN"] = "http://localhost:3000"
+    return env
 
 
 def read_remote():
@@ -906,12 +911,47 @@ def autostart_enabled():
     return SYSTEMD_UNIT.exists() or XDG_AUTOSTART.exists()
 
 
+def offer_signin(interactive):
+    """Agents that say they are signed out: sign them in here (attached to this terminal), or point to the dashboard.
+    Returns the labels still not signed in."""
+    step("Coding agent sign-in")
+    try:
+        if str(BACKEND) not in sys.path:
+            sys.path.insert(0, str(BACKEND))
+        import catalog
+        import cli
+        import signin
+    except Exception:
+        say("   Skipped: the sign-in check could not load. Sign in from the dashboard: Usage > Agent accounts.")
+        return []
+    left = []
+    for vendor in cli.VENDORS_CLI:
+        if not cli._which(vendor) or signin.status(vendor) != "signed_out":
+            continue
+        label = catalog.VENDORS[vendor]["label"]
+        argv, env = signin.command(vendor)
+        if interactive and ask(f"Sign in to {label} now?", True):
+            try:
+                subprocess.run(argv, env={**os.environ, **env})
+            except KeyboardInterrupt:  # Ctrl+C cancels the sign-in; the console sends it to us too
+                say("")
+            if signin.status(vendor) != "signed_out":
+                continue
+        left.append(label)
+    if left:
+        say("   Not signed in: " + ", ".join(left) + ". Sign in from the dashboard: Usage > Agent accounts.")
+    else:
+        say("   Every agent that can report it is signed in.")
+    return left
+
+
 # ---------- commands ----------
 def cmd_install(a):
     missing = check()
     if missing:
         fail("install these first, then run this again:\n" + "\n".join(f" - {m}" for m in missing)
              + "\nThe one-line installer in guide.md installs them for you.")
+    offer_signin(sys.stdin.isatty() and not YES)
     step("Settings")
     if a.no_env:
         say("   Skipped (--no-env): create backend/.env as described in guide.md.")
@@ -971,7 +1011,7 @@ def cmd_start(a):
     api = web = None
     try:
         step("Starting")
-        api = subprocess.Popen(backend_cmd(), cwd=BACKEND, env=backend_env())
+        api = subprocess.Popen(backend_cmd(), cwd=BACKEND, env=backend_env(a.dev))
         remember("backend", api)
         if not wait_for(lambda: api_up() or api.poll() is not None, 90) or api.poll() is not None:
             fail("The backend did not start. Its message is shown above.")

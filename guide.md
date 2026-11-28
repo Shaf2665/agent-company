@@ -22,6 +22,8 @@ This guide gets the app running on your own computer and walks you through every
 
 Only **one coding agent, installed and signed in**: your CEO thinks with it. The installer takes care of everything else (Python, Node.js, Git and the database).
 
+You can also sign in after installing: the dashboard's **Usage → Agent accounts** has a **Sign in** button per agent, which works from any device, also when AgentOS runs on a VPS. The installer offers it too.
+
 | Agent | Command to check | Sign in |
 |---|---|---|
 | Claude Code | `claude --version` | run `claude` once |
@@ -166,7 +168,7 @@ curl -fsSL https://raw.githubusercontent.com/Shaf2665/agent-company/main/scripts
 
 **Good to know:**
 - On a **Windows** server, AgentOS starts when someone logs in. Turn on automatic sign-in if it must come back after a reboot by itself.
-- The coding agents must be installed and signed in **on the server**: sign in to them over SSH, the same way as on your own computer. For your Google plan that is Antigravity (`curl -fsSL https://antigravity.google/cli/install.sh | bash`, then `agy`).
+- The coding agents must be installed and signed in **on the server**. Install them over SSH, then sign in from the dashboard: **Usage → Agent accounts → Sign in** runs each agent's own sign-in on the server and shows it in your browser. For your Google plan that is Antigravity (`curl -fsSL https://antigravity.google/cli/install.sh | bash`, then `agy`).
 - **Connector machines** reach the server at its new address. With Tailscale they must join the same tailnet.
 - In the **Agent Browser**, a page can either run its scripts or be inspected, one at a time. This is so a page you open can never act with your sign-in.
 
@@ -324,8 +326,9 @@ Do these in order. Each one names what you should see.
 
 | Problem | Fix |
 |---|---|
-| The wizard says an agent is "Not found on this machine" | Install it and sign in, then `agentos stop` and `agentos start`, and press **Re-check**. |
-| **Test connection** fails | Read the message shown: it is the coding agent's own error. Usually you are not signed in, or the model is not on your plan. |
+| The wizard says an agent is "Not found on this machine" | Install it, then `agentos stop` and `agentos start`, and press **Re-check**. |
+| **Test connection** fails | Read the message shown: it is the coding agent's own error. Usually you are not signed in (press **Sign in** next to the agent), or the model is not on your plan. |
+| Codex sign-in fails with a device code error | Switch on "device code login" in ChatGPT's security settings, then sign in again. |
 | The CEO takes very long to answer | Each answer is a full coding-agent run (10 to 60 seconds). Pick a faster model on the CEO's card in AI Team. |
 | A requirement stays "In progress" with no movement | Check the project's **Autopilot** switch is on, and that nobody on the team is resting (AI Team). The requirement card shows a note when it is waiting for something. |
 | Nothing happens after Confirm | The project manager may be resting; the CEO stands in. If both are, work resumes when a limit resets. |
@@ -356,7 +359,7 @@ cd backend
 .venv\Scripts\activate
 
 # no database or server needed
-python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py -n 0
+python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py -n 0
 
 # needs MongoDB running
 $env:MONGO_URL = "mongodb://localhost:27017"

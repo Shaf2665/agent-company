@@ -82,6 +82,7 @@ For a domain or IP, also allow ports 80 and 443 in your VPS provider's firewall.
 | **Requirement loop** | Each project has a project manager and a team. The manager breaks a requirement into up to five tasks, reads the team's one-line summaries when a round finishes, and assigns again or declares it done. Five rounds at most, one requirement at a time per project, one owner approval at the end. |
 | **Onboarding** | A three-step wizard: company name, your CEO (name, coding agent, model, with a live connection test), and an optional first project. |
 | **Subscription CLIs** | Agents run through the coding agent installed on this machine, in a read-only mode, on your own subscription. Supported: Claude Code, Codex, GitHub Copilot CLI, Google Antigravity (`agy`), Cursor. |
+| **Agent accounts** | Usage → Agent accounts shows which coding agents are signed in. **Sign in** opens a terminal in the dashboard that runs the agent's own sign-in on the AgentOS machine, so you can sign in from any device, also on a VPS. |
 | **Usage & limits** | Claude Code and Codex report their real limit windows and reset times. Copilot requests are counted against your plan. Antigravity and Cursor show an estimate. An agent that reaches a real limit rests until it resets and its work moves to a teammate. |
 | **Memory** | No limit, searchable by meaning and keyword. Each agent gets the pinned memories plus the ones most relevant to its task, leaves a one-line record of every finished task, and can recall older work from any project. |
 | **About me** | Paste what ChatGPT or Claude remembers about you. Only your CEO sees it. |
@@ -233,7 +234,7 @@ docs/superpowers/     design documents and build plans for each feature
 
 ```bash
 cd backend
-python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py -n 0   # nothing else needed
+python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py -n 0   # nothing else needed
 MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py -n 0
 ```
 
@@ -247,8 +248,11 @@ MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/
 | "MongoDB could not be set up automatically" | Your Linux has no official MongoDB build (for example Arch). Start MongoDB yourself on port 27017, or install Docker and run `agentos install --docker` |
 | MongoDB does not start on Windows | The installer runs Microsoft's Visual C++ runtime installer when needed. If that was cancelled, run `agentos start` again and allow it. Details are in `~/.agentos/logs/mongod.log` |
 | "Port 8001 is used by another program" | Close that program, or stop an older copy with `agentos stop` |
-| Wizard says a coding agent is "Not found on this machine" | Install it, sign in once in a terminal, then `agentos stop` and `agentos start`, and press **Re-check** |
-| **Test connection** fails | The message shown is the coding agent's own error: usually not signed in, or the model is not on your plan |
+| Wizard says a coding agent is "Not found on this machine" | Install it, then `agentos stop` and `agentos start`, and press **Re-check** |
+| **Test connection** fails | The message shown is the coding agent's own error: usually not signed in (use **Sign in** next to it), or the model is not on your plan |
+| Codex sign-in fails with a device code error | Switch on "device code login" in ChatGPT's security settings, then sign in again |
+| Antigravity on Linux does not stay signed in | It keeps its session in the system keyring. On a bare server install one, for example `sudo apt install gnome-keyring` |
+| "AgentOS answers only on localhost until a password is set" | You opened AgentOS by another name or address without a password. Use `http://localhost:8001`, or set up `agentos remote on` |
 | Cursor CLI crashes on Windows with "Application Control policy has blocked this file" | Windows Smart App Control is blocking Cursor's unsigned module; Cursor cannot run until that is turned off |
 | A requirement stays "In progress" | Check the project's **Autopilot** switch and that someone on its team is available. The requirement card shows a note when it is waiting |
 | Memory search says "keyword-only" | The search model is downloaded on first use; the backend needs internet access once. Search still works by keyword meanwhile |
@@ -259,6 +263,8 @@ MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/
 | Connector shows offline | Check the `--server` URL and token. The machine must reach the server over HTTPS |
 | Agent Browser can't open a page | Use a public URL or a tunnel. Some sites block server fetches; try with **Run scripts** on |
 | Remote access: the browser shows a certificate error, or nothing loads | The domain must point at this server (DNS A record) and ports 80 and 443 must be open, also in your VPS provider's firewall. Details are in `~/.agentos/logs/caddy.log` |
+| Remote access through your own proxy: **Sign in** says AgentOS refused the connection | The proxy must pass websockets on: forward the `Upgrade` and `Connection` headers (nginx: `proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade";`) |
+| "Requests from other sites are refused" without a password | Only the dashboard itself may call the API. If you serve your own front end from another address, list it in `CORS_ORIGINS` in `backend/.env` (for example `CORS_ORIGINS="http://localhost:5000"`); `*` no longer opens the API to every site |
 | Forgot the password | Run `agentos password` on the server |
 | Signing in keeps returning to the sign-in page | The sign-in cookie needs HTTPS. Open the `https://` address that `agentos status` shows (in `proxy` mode, serve your proxy over HTTPS) |
 | Tailscale: "serve" fails or mentions HTTPS | Enable HTTPS certificates for your tailnet with the link Tailscale prints, then run `agentos remote on` again. Connector machines must join the same tailnet |

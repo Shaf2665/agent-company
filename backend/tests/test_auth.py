@@ -100,7 +100,7 @@ def test_imports_without_fastapi():
 
 # ---------- the API middleware (Task 2) ----------
 import pytest  # noqa: E402
-from fastapi import FastAPI  # noqa: E402
+from fastapi import FastAPI, WebSocket  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 CORS = {"allow_credentials": True, "allow_origins": ["*"], "allow_methods": ["*"], "allow_headers": ["*"]}
@@ -115,7 +115,7 @@ def peer(app, ip):
     return shim
 
 
-def make(tmp_path, monkeypatch, ip="127.0.0.1", with_browser=False):
+def make(tmp_path, monkeypatch, ip="127.0.0.1", with_browser=False, base_url="https://localhost"):
     a = auth.Auth(tmp_path)
     monkeypatch.setattr(auth, "_shared", a)
     app = FastAPI(**auth.docs_kwargs(a))
@@ -130,7 +130,11 @@ def make(tmp_path, monkeypatch, ip="127.0.0.1", with_browser=False):
         app.add_api_route("/api/browser/project/x/index.html", lambda: {"ok": True}, methods=["GET"])
     app.include_router(auth.routes(a))
     auth.protect(app, a, CORS)
-    return a, TestClient(peer(app, ip), base_url="https://testserver")
+    async def ws(websocket: WebSocket):
+        await websocket.accept()
+        await websocket.close()
+    app.add_api_websocket_route("/api/cli/signin/{vendor}", ws)
+    return a, TestClient(peer(app, ip), base_url=base_url)
 
 
 def test_open_without_password(tmp_path, monkeypatch):
@@ -235,7 +239,7 @@ def test_cross_site_requests_refused(tmp_path, monkeypatch):
     assert c.post("/api/things", headers={**cookie, "Sec-Fetch-Site": "same-site"}).status_code == 403   # another *.sslip.io page
     assert c.get("/api/agents", headers={**cookie, "Sec-Fetch-Site": "cross-site"}).status_code == 403
     assert c.post("/api/things", headers={**cookie, "Origin": "https://evil.sslip.io"}).status_code == 403   # older browsers
-    assert c.post("/api/things", headers={**cookie, "Origin": "https://testserver"}).status_code == 200
+    assert c.post("/api/things", headers={**cookie, "Origin": "https://localhost"}).status_code == 200
     assert c.post("/api/things", headers={**cookie, "Origin": "https://agents.example.com", "X-Forwarded-Host": "agents.example.com"}).status_code == 200
     assert c.post("/api/things", headers=cookie).status_code == 200   # no browser headers: scripts and connectors
 
@@ -328,3 +332,57 @@ def test_untrusted_pages_are_sealed(tmp_path, monkeypatch, query):
     csp = c.get(f"/api/browser/project/p1/index.html{query}").headers["content-security-policy"]
     assert csp == (browser.SANDBOX_INSPECT if query else browser.SANDBOX_SEALED)
     assert not ("allow-scripts" in csp and "allow-same-origin" in csp)
+
+
+# ---------- DNS rebinding: no password means loopback names only ----------
+def test_loopback_host():
+    for h in ("localhost", "LOCALHOST:3000", "127.0.0.1:8001", "[::1]:8001", "127.0.0.1"):
+        assert auth.loopback_host(h), h
+    for h in ("evil.com", "127.0.0.1.evil.com", "localhost.evil.com:8001", "", "[::2]:80"):
+        assert not auth.loopback_host(h), h
+
+
+def test_rebinding_refused_without_password(tmp_path, monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+    _, c = make(tmp_path, monkeypatch, base_url="http://evil.com:8001")
+    r = c.get("/api/agents")
+    assert r.status_code == 403 and r.json()["detail"] == auth.UNKNOWN_HOST
+    with pytest.raises(WebSocketDisconnect) as e:
+        with c.websocket_connect("/api/cli/signin/codex", headers={"host": "evil.com:8001"}) as w:
+            w.receive_text()
+    assert e.value.code == 4403
+    with c.websocket_connect("/api/cli/signin/codex", headers={"host": "localhost:8001"}) as w:
+        assert w.receive()["type"] == "websocket.close"   # reached the endpoint (which accepts, then closes)
+    assert c.get("/").status_code == 200   # the dashboard files hold no data
+
+
+def test_loopback_hosts_pass(tmp_path, monkeypatch):
+    for base in ("http://localhost:8001", "http://127.0.0.1:8001"):
+        _, c = make(tmp_path, monkeypatch, base_url=base)
+        assert c.get("/api/agents").status_code == 200, base
+
+
+# ---------- no password: other websites must not read the API (CORS_ORIGINS="*" let them) ----------
+def test_other_sites_refused_without_password(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENTOS_DEV_ORIGIN", raising=False)
+    monkeypatch.setenv("CORS_ORIGINS", "*")
+    _, c = make(tmp_path, monkeypatch)
+    evil = {"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}
+    r = c.get("/api/agents", headers=evil)
+    assert r.status_code == 403 and r.json()["detail"] == auth.CROSS_SITE
+    assert c.post("/api/things", headers={"Origin": "https://evil.example"}).status_code == 403   # browsers without Sec-Fetch-Site
+    # an app an agent built, on another localhost port, is "same-site" but not the dashboard
+    assert c.get("/api/agents", headers={"Origin": "http://localhost:5173", "Sec-Fetch-Site": "same-site"}).status_code == 403
+    assert c.get("/api/agents", headers={"Sec-Fetch-Site": "same-origin"}).status_code == 200
+    assert c.get("/api/agents", headers={"Sec-Fetch-Site": "none"}).status_code == 200   # typed into the address bar
+    assert c.get("/api/agents").status_code == 200   # scripts, curl, connectors
+    assert c.get("/", headers=evil).status_code == 200   # the dashboard files hold no data
+
+
+def test_trusted_origins_allowed_without_password(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTOS_DEV_ORIGIN", "http://localhost:3000")   # agentos start --dev
+    monkeypatch.setenv("CORS_ORIGINS", "https://my.dashboard.example,*")
+    _, c = make(tmp_path, monkeypatch)
+    assert c.get("/api/agents", headers={"Origin": "http://localhost:3000", "Sec-Fetch-Site": "same-site"}).status_code == 200
+    assert c.get("/api/agents", headers={"Origin": "https://my.dashboard.example", "Sec-Fetch-Site": "cross-site"}).status_code == 200
+    assert c.get("/api/agents", headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}).status_code == 403
