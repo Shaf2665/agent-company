@@ -8,7 +8,9 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 
+import auth
 import cli
 
 # The command line never contains anything a user typed: typed keys only reach the running CLI.
@@ -91,7 +93,7 @@ class Session:
         self.vendor, self.started = vendor, time.time()
         self.buf, self.exit_code = bytearray(), None
         self.detached_at = time.time()
-        self._listener, self._lock = None, threading.Lock()
+        self._listener, self._lock, self.finished = None, threading.Lock(), False
         full_env = {**os.environ, **env}
         if os.name == "nt":
             from winpty import PtyProcess
@@ -106,14 +108,14 @@ class Session:
     def _emit(self, data):
         with self._lock:
             if data is None:
-                fn = self._listener
+                self.finished = True
             else:
                 self.buf += data
                 if len(self.buf) > REPLAY:
                     del self.buf[:len(self.buf) - REPLAY]
                     while self.buf and 0x80 <= self.buf[0] < 0xC0:  # don't start the replay inside a character
                         del self.buf[0]
-                fn = self._listener
+            fn = self._listener
             if fn:
                 fn(data)
 
@@ -135,12 +137,18 @@ class Session:
         self._emit(None)
 
     def listen(self, fn):
-        """Sets the listener and returns the output so far, atomically, so nothing is lost or sent twice."""
+        """Makes `fn` the listener and returns (output so far, finished), atomically, so nothing is lost or sent twice.
+        A listener it replaces (an old socket from a phone that dropped) is called with False."""
         with self._lock:
-            self._listener = fn
-            if fn is None:
-                self.detached_at = time.time()
-            return bytes(self.buf)
+            old, self._listener = self._listener, fn
+            if old:
+                old(False)
+            return bytes(self.buf), self.finished
+
+    def detach(self, fn):
+        with self._lock:
+            if self._listener is fn:
+                self._listener, self.detached_at = None, time.time()
 
     def write(self, data):
         try:
@@ -172,3 +180,134 @@ class Session:
             self.proc.close()  # unblocks the reader on platforms where the pty stays open
         except Exception:
             pass
+
+
+# ---------- one session at a time, and its websocket ----------
+CURRENT = None
+_registry = threading.Lock()
+WATCH_TICK = 0.5
+
+
+def _finish(s):
+    global CURRENT
+    with _registry:
+        if CURRENT is s:
+            CURRENT = None
+
+
+def _watch(s):
+    """Ends a session after MAX_LIFE, or GRACE seconds with nobody attached (also an exited one nobody came back for)."""
+    while CURRENT is s:
+        time.sleep(WATCH_TICK)
+        now = time.time()
+        if now - s.started > MAX_LIFE or (s._listener is None and now - s.detached_at > GRACE):
+            s.kill()
+            _finish(s)
+            return
+
+
+def open_session(vendor):
+    """The session for `vendor` (a running one is re-attached), or a close code: 4400 unknown or not installed,
+    4409 another agent's sign-in is open."""
+    global CURRENT
+    if vendor not in LOGIN:
+        return 4400
+    with _registry:
+        s = CURRENT
+        if s is not None and s.vendor == vendor:
+            return s
+        if s is not None and not s.finished:
+            return 4409
+        cmd = command(vendor)
+        if not cmd:
+            return 4400
+        CURRENT = Session(vendor, *cmd)
+        threading.Thread(target=_watch, args=(CURRENT,), daemon=True).start()
+        return CURRENT
+
+
+def origin_ok(scope):
+    """The handshake must come from the dashboard's own page: Origin equals Host (or the proxy's X-Forwarded-Host),
+    or both are this machine (the development server on :3000 talking to :8001)."""
+    origin = auth._header(scope, b"origin")
+    if not origin:
+        return False
+    try:
+        netloc = urlsplit(origin).netloc
+    except ValueError:
+        return False
+    host = auth._header(scope, b"host")
+    if netloc and netloc in (host, auth._header(scope, b"x-forwarded-host")):
+        return True
+    return auth.loopback_host(netloc) and auth.loopback_host(host)
+
+
+def router():
+    import asyncio
+
+    from fastapi import APIRouter, WebSocket
+
+    import catalog
+
+    r = APIRouter(prefix="/api/cli")
+
+    @r.get("/auth")
+    async def agent_accounts():
+        found = await asyncio.to_thread(statuses)
+        return [{"vendor": v, "label": catalog.VENDORS[v]["label"], "status": st} for v, st in found.items()]
+
+    @r.websocket("/signin/{vendor}")
+    async def signin_socket(websocket: WebSocket, vendor: str):
+        await websocket.accept()  # refuse after accepting, so the browser sees the code
+        if not origin_ok(websocket.scope):
+            return await websocket.close(4403)
+        s = await asyncio.to_thread(open_session, vendor)
+        if isinstance(s, int):
+            return await websocket.close(s)
+        loop, queue = asyncio.get_running_loop(), asyncio.Queue()
+
+        def on_output(data):
+            loop.call_soon_threadsafe(queue.put_nowait, data)
+
+        so_far, finished = s.listen(on_output)
+        if finished:
+            queue.put_nowait(None)
+
+        async def send():
+            if so_far:
+                await websocket.send_bytes(so_far)
+            while True:
+                data = await queue.get()
+                if data is False:  # a newer socket took over
+                    return await websocket.close(4000)
+                if data is None:
+                    break
+                await websocket.send_bytes(data)
+            await websocket.send_text(json.dumps({"type": "exit", "code": s.exit_code}))
+            _finish(s)
+            await websocket.close()
+
+        async def receive():
+            while True:
+                msg = await websocket.receive()
+                if msg["type"] == "websocket.disconnect":
+                    return
+                if msg.get("bytes") is not None:
+                    s.write(msg["bytes"])
+                elif msg.get("text"):
+                    try:
+                        m = json.loads(msg["text"])
+                    except ValueError:
+                        continue
+                    if isinstance(m, dict) and m.get("type") == "resize":
+                        s.resize(m.get("cols"), m.get("rows"))
+
+        tasks = [asyncio.create_task(send()), asyncio.create_task(receive())]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in tasks:
+                t.cancel()
+            s.detach(on_output)
+
+    return r

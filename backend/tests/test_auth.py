@@ -100,7 +100,7 @@ def test_imports_without_fastapi():
 
 # ---------- the API middleware (Task 2) ----------
 import pytest  # noqa: E402
-from fastapi import FastAPI  # noqa: E402
+from fastapi import FastAPI, WebSocket  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 CORS = {"allow_credentials": True, "allow_origins": ["*"], "allow_methods": ["*"], "allow_headers": ["*"]}
@@ -130,7 +130,7 @@ def make(tmp_path, monkeypatch, ip="127.0.0.1", with_browser=False, base_url="ht
         app.add_api_route("/api/browser/project/x/index.html", lambda: {"ok": True}, methods=["GET"])
     app.include_router(auth.routes(a))
     auth.protect(app, a, CORS)
-    async def ws(websocket):
+    async def ws(websocket: WebSocket):
         await websocket.accept()
         await websocket.close()
     app.add_api_websocket_route("/api/cli/signin/{vendor}", ws)
@@ -348,9 +348,11 @@ def test_rebinding_refused_without_password(tmp_path, monkeypatch):
     r = c.get("/api/agents")
     assert r.status_code == 403 and r.json()["detail"] == auth.UNKNOWN_HOST
     with pytest.raises(WebSocketDisconnect) as e:
-        with c.websocket_connect("/api/cli/signin/codex") as w:
+        with c.websocket_connect("/api/cli/signin/codex", headers={"host": "evil.com:8001"}) as w:
             w.receive_text()
     assert e.value.code == 4403
+    with c.websocket_connect("/api/cli/signin/codex", headers={"host": "localhost:8001"}) as w:
+        assert w.receive()["type"] == "websocket.close"   # reached the endpoint (which accepts, then closes)
     assert c.get("/").status_code == 200   # the dashboard files hold no data
 
 

@@ -165,3 +165,130 @@ def test_replay_is_capped(monkeypatch):
     s = signin.Session("codex", [sys.executable, "-c", prog], {})
     assert wait_for(lambda: s.exit_code is not None)
     assert len(s.buf) <= 1000 and "END" in text(s)
+
+
+# ---------- the API ----------
+import json  # noqa: E402
+
+from fastapi import FastAPI  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from starlette.websockets import WebSocketDisconnect  # noqa: E402
+
+import auth  # noqa: E402
+
+HOST = {"host": "localhost:8001"}
+LOCAL = {**HOST, "origin": "http://localhost:8001"}
+
+
+def client(tmp_path, monkeypatch, prog=ECHO, password=False):
+    a = auth.Auth(tmp_path)
+    if password:
+        auth.write_auth(tmp_path, "correct horse battery")
+    monkeypatch.setattr(signin, "command", lambda v: ([sys.executable, "-c", prog], {}) if v in signin.LOGIN else None)
+    app = FastAPI()
+    app.include_router(signin.router())
+    auth.protect(app, a, {})
+    return TestClient(app, base_url="http://localhost:8001")
+
+
+def read_until(w, pred):
+    out, texts = b"", []
+    while not pred(out.decode("utf-8", "replace"), texts):
+        m = w.receive()
+        assert m["type"] != "websocket.close", (m, out)
+        if m.get("bytes") is not None:
+            out += m["bytes"]
+        elif m.get("text") is not None:
+            texts.append(json.loads(m["text"]))
+    return out.decode("utf-8", "replace"), texts
+
+
+def close_code(c, url, headers=LOCAL):
+    with c.websocket_connect(url, headers=headers) as w:
+        m = w.receive()
+        assert m["type"] == "websocket.close", m
+        return m["code"]
+
+
+def test_ws_relays_and_exits(tmp_path, monkeypatch):
+    c = client(tmp_path, monkeypatch)
+    with c.websocket_connect("/api/cli/signin/codex", headers=LOCAL) as w:
+        read_until(w, lambda o, t: "ready" in o)
+        w.send_text(json.dumps({"type": "resize", "cols": 80, "rows": 24}))
+        w.send_bytes(b"hi\r")
+        out, texts = read_until(w, lambda o, t: t)
+        assert "got:hi" in out and texts == [{"type": "exit", "code": 0}]
+    assert wait_for(lambda: signin.CURRENT is None, 5)
+
+
+def test_ws_foreign_origin(tmp_path, monkeypatch):
+    c = client(tmp_path, monkeypatch)
+    assert close_code(c, "/api/cli/signin/codex", {**HOST, "origin": "http://evil.com"}) == 4403
+    assert close_code(c, "/api/cli/signin/codex", HOST) == 4403
+    assert signin.CURRENT is None
+
+
+def test_dev_server_origin_accepted(tmp_path, monkeypatch):
+    c = client(tmp_path, monkeypatch)
+    with c.websocket_connect("/api/cli/signin/codex", headers={**HOST, "origin": "http://localhost:3000"}) as w:
+        read_until(w, lambda o, t: "ready" in o)
+
+
+def test_ws_unknown_vendor(tmp_path, monkeypatch):
+    c = client(tmp_path, monkeypatch)
+    assert close_code(c, "/api/cli/signin/aider") == 4400
+
+
+def test_ws_other_agent_busy(tmp_path, monkeypatch):
+    c = client(tmp_path, monkeypatch)
+    with c.websocket_connect("/api/cli/signin/codex", headers=LOCAL) as w:
+        read_until(w, lambda o, t: "ready" in o)
+        assert close_code(c, "/api/cli/signin/cursor") == 4409
+
+
+def test_reattach_replays(tmp_path, monkeypatch):
+    c = client(tmp_path, monkeypatch)
+    with c.websocket_connect("/api/cli/signin/codex", headers=LOCAL) as w:
+        read_until(w, lambda o, t: "ready" in o)
+    first = signin.CURRENT
+    with c.websocket_connect("/api/cli/signin/codex", headers=LOCAL) as w:
+        m = w.receive()
+        assert b"ready" in m["bytes"] and signin.CURRENT is first
+        w.send_bytes(b"again\r")
+        out, texts = read_until(w, lambda o, t: t)
+        assert "got:again" in out and texts[-1]["code"] == 0
+
+
+def test_reattach_after_exit_gets_exit_frame(tmp_path, monkeypatch):
+    c = client(tmp_path, monkeypatch, prog="import time; print('ready', flush=True); time.sleep(1.5); print('bye', flush=True)")
+    with c.websocket_connect("/api/cli/signin/codex", headers=LOCAL) as w:
+        read_until(w, lambda o, t: "ready" in o)
+    s = signin.CURRENT
+    assert wait_for(lambda: s.exit_code is not None)
+    with c.websocket_connect("/api/cli/signin/codex", headers=LOCAL) as w:
+        out, texts = read_until(w, lambda o, t: t)
+        assert "bye" in out and texts == [{"type": "exit", "code": 0}]
+
+
+def test_grace_kills_unattended(tmp_path, monkeypatch):
+    monkeypatch.setattr(signin, "GRACE", 1)
+    c = client(tmp_path, monkeypatch)
+    with c.websocket_connect("/api/cli/signin/codex", headers=LOCAL) as w:
+        read_until(w, lambda o, t: "ready" in o)
+    s = signin.CURRENT
+    assert wait_for(lambda: signin.CURRENT is None, 5)
+    assert wait_for(lambda: not alive(s.proc.pid), 5)
+
+
+def test_password_ws_needs_cookie(tmp_path, monkeypatch):
+    c = client(tmp_path, monkeypatch, password=True)
+    with pytest.raises(WebSocketDisconnect) as e:
+        with c.websocket_connect("/api/cli/signin/codex", headers=LOCAL) as w:
+            w.receive()
+    assert e.value.code == 4401 and signin.CURRENT is None
+
+
+def test_cli_auth_lists_installed(tmp_path, monkeypatch):
+    c = client(tmp_path, monkeypatch)
+    monkeypatch.setattr(signin, "statuses", lambda: {"codex": "signed_in"})
+    assert c.get("/api/cli/auth").json() == [{"vendor": "codex", "label": "OpenAI Codex", "status": "signed_in"}]
