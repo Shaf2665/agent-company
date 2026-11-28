@@ -128,6 +128,30 @@ def test_password_from_env_is_written(tmp_path, monkeypatch):
     assert auth.Auth(tmp_path).check_password("long-enough-password", "1.1.1.1") == (True, 0)
 
 
+def test_caddy_checksum_match(tmp_path):
+    import hashlib
+    f = tmp_path / "caddy_2.11.9_linux_amd64.tar.gz"
+    f.write_bytes(b"caddy archive")
+    good = hashlib.sha512(b"caddy archive").hexdigest()
+    sums = f"{'0' * 128}  caddy_2.11.9_windows_amd64.zip\n{good}  caddy_2.11.9_linux_amd64.tar.gz\n"
+    assert install.sha512_ok(f, sums, f.name)
+    assert not install.sha512_ok(f, sums.replace(good, "1" * 128), f.name)
+    assert not install.sha512_ok(f, f"{'0' * 128}  other.tar.gz\n", f.name)
+
+
+def test_remote_url_modes(tmp_path, monkeypatch):
+    import subprocess as sp
+    monkeypatch.setattr(install, "REMOTE_FILE", tmp_path / "remote.json")
+    assert install.remote_url() is None
+    install.write_remote("domain", "h.example.com")
+    assert install.remote_url() == "https://h.example.com"
+    install.write_remote("proxy")
+    assert install.remote_url() is None
+    install.write_remote("tailscale")
+    monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: sp.CompletedProcess(a, 0, stdout='{"Self": {"DNSName": "vps.tail1234.ts.net."}}', stderr=""))
+    assert install.remote_url() == "https://vps.tail1234.ts.net"
+
+
 def test_files_hash_changes_with_content(tmp_path):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.js").write_text("one")
