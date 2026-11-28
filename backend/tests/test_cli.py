@@ -1,4 +1,5 @@
 # Unit tests for cli.py against real captured CLI output. Run: python -m pytest tests/test_cli.py -n 0
+import os
 import shutil
 import subprocess
 import sys
@@ -235,3 +236,20 @@ def test_stopped_run_reports_it(monkeypatch):
     monkeypatch.setattr(cli, "_exec", stopped)
     r = cli.run("codex", "default", "hi", key="t9")
     assert r["ok"] is False and r["stopped"] is True and "Stopped" in r["error"] and "t9" not in cli._stopped
+
+
+def test_each_run_gets_its_own_folder(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setenv("AGENTOS_WORKDIR", str(tmp_path))
+    monkeypatch.setattr(cli.shutil, "which", lambda n, path=None: "exe")
+
+    def record(argv, stdin=None, timeout=30, cwd=None, key=None):
+        seen.append(cwd)
+        assert os.path.isdir(cwd)
+        return 0, "", ""
+    monkeypatch.setattr(cli, "_exec", record)
+    cli.run("codex", "default", "hi")
+    cli.run("codex", "default", "hi")
+    assert len(set(seen)) == 2
+    for d in seen:
+        assert Path(d).parent == tmp_path / "runs" and not os.path.exists(d)

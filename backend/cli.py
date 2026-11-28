@@ -10,6 +10,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 from datetime import datetime, timezone
 
 from catalog import VENDORS, CLI_DEFAULT_MODELS
@@ -281,8 +282,11 @@ def run(vendor, model, prompt, timeout=None, key=None):
     argv, stdin = build(vendor, exe, model, prompt)
     if stdin is None and exe.lower().endswith((".cmd", ".bat")):  # a prompt must never reach cmd.exe as an argument
         return {**fail, "error": f"{label} is installed as a script wrapper, which cannot take a prompt safely"}
+    runs = os.path.join(workdir(), "runs")
+    os.makedirs(runs, exist_ok=True)
     try:
-        code, out, err = _exec(argv, stdin, timeout, workdir(), key=key)
+        with tempfile.TemporaryDirectory(dir=runs, ignore_cleanup_errors=True) as cwd:  # runs never share a folder
+            code, out, err = _exec(argv, stdin, timeout, cwd, key=key)
     except subprocess.TimeoutExpired:
         if key in _stopped:
             _stopped.discard(key)
