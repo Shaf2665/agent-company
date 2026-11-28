@@ -906,12 +906,44 @@ def autostart_enabled():
     return SYSTEMD_UNIT.exists() or XDG_AUTOSTART.exists()
 
 
+def offer_signin(interactive):
+    """Agents that say they are signed out: sign them in here (attached to this terminal), or point to the dashboard.
+    Returns the labels still not signed in."""
+    step("Coding agent sign-in")
+    try:
+        if str(BACKEND) not in sys.path:
+            sys.path.insert(0, str(BACKEND))
+        import catalog
+        import cli
+        import signin
+    except Exception:
+        say("   Skipped: the sign-in check could not load. Sign in from the dashboard: Usage > Agent accounts.")
+        return []
+    left = []
+    for vendor in cli.VENDORS_CLI:
+        if not cli._which(vendor) or signin.status(vendor) != "signed_out":
+            continue
+        label = catalog.VENDORS[vendor]["label"]
+        argv, env = signin.command(vendor)
+        if interactive and ask(f"Sign in to {label} now?", True):
+            subprocess.run(argv, env={**os.environ, **env})
+            if signin.status(vendor) != "signed_out":
+                continue
+        left.append(label)
+    if left:
+        say("   Not signed in: " + ", ".join(left) + ". Sign in from the dashboard: Usage > Agent accounts.")
+    else:
+        say("   Every agent that can report it is signed in.")
+    return left
+
+
 # ---------- commands ----------
 def cmd_install(a):
     missing = check()
     if missing:
         fail("install these first, then run this again:\n" + "\n".join(f" - {m}" for m in missing)
              + "\nThe one-line installer in guide.md installs them for you.")
+    offer_signin(sys.stdin.isatty() and not YES)
     step("Settings")
     if a.no_env:
         say("   Skipped (--no-env): create backend/.env as described in guide.md.")

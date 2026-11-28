@@ -186,3 +186,32 @@ def test_files_hash_changes_with_content(tmp_path):
     (tmp_path / "src" / "a.js").write_text("one")
     (tmp_path / "src" / "b.js").write_text("")
     assert install.files_hash([tmp_path / "src"]) != first
+
+
+# ---------- sign-in offer ----------
+def test_offer_signin_lists_when_not_interactive(monkeypatch, capsys):
+    import cli
+    import signin
+    monkeypatch.setattr(cli, "_which", lambda v: "/bin/codex" if v == "codex" else None)
+    monkeypatch.setattr(signin, "status", lambda v: "signed_out")
+    monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: pytest.fail("must not start a sign-in"))
+    assert install.offer_signin(False) == ["OpenAI Codex"]
+    assert "Usage > Agent accounts" in capsys.readouterr().out
+
+
+def test_offer_signin_runs_the_login_when_interactive(monkeypatch):
+    import cli
+    import signin
+    ran = []
+    monkeypatch.setattr(cli, "_which", lambda v: "/bin/cursor" if v == "cursor" else None)
+    monkeypatch.setattr(signin, "status", lambda v: "signed_out")
+    monkeypatch.setattr(install, "ask", lambda q, d=True: True)
+    monkeypatch.setattr(install.subprocess, "run", lambda argv, **k: ran.append((argv, k["env"]["NO_OPEN_BROWSER"])))
+    install.offer_signin(True)
+    assert ran == [(["/bin/cursor", "login"], "1")]
+
+
+def test_offer_signin_skips_without_backend(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "signin", None)  # import fails, as when backend files are missing
+    assert install.offer_signin(False) == []
+    assert "skipped" in capsys.readouterr().out.lower()

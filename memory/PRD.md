@@ -84,6 +84,7 @@ Upgrade 2: native Hermes Agent, OpenClaw and other agents; agent collaboration; 
     - Windows `remote on/off` in proxy mode.
     - A clean Ubuntu 24.04 container: unattended install with `--remote <ip>`, Caddy download/checksum/start, Caddy routing for the sslip name, 401/200 by cookie, stop, remote off.
   - Not verified: a real certificate being issued (no machine with a public IP was available), Tailscale mode, the reboot with linger, a non-root sudo user.
+- DONE 2026-11-28: One-click sign-in for coding agents: Usage → Agent accounts shows each installed agent's sign-in status and opens its own sign-in in a terminal inside the dashboard (xterm.js over a websocket, a pseudo-terminal on the machine), from any device. The installer offers sign-in too. Also: without a password the API answers only on localhost (DNS rebinding fix). Design: docs/superpowers/specs/2026-11-28-cli-sign-in-design.md
 - DONE 2026-11-28: Antigravity on Linux (design: docs/superpowers/specs/2026-11-28-antigravity-linux-design.md)
   - Gemini CLI was planned as a provider for Linux. It was dropped: since 2026-06-18 Google refuses Gemini CLI for personal plans (Code Assist for individuals, Google AI Pro/Ultra), and a test with the owner's Google AI Pro account got "This client is no longer supported".
   - Antigravity's own CLI (`agy`) runs on Linux, so it is the Google provider everywhere. Install with `curl -fsSL https://antigravity.google/cli/install.sh | bash` (into ~/.local/bin, SHA-512 checked).
