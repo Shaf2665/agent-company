@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { onUnauthorized } from "../lib/auth";
 import { useNavigate, useParams } from "react-router-dom";
 import { Hash, Send, Plus, FolderKanban } from "lucide-react";
 import { api, BASE, timeAgo, usePoll } from "../lib/api";
@@ -64,6 +65,7 @@ export default function Chat() {
     setText(""); setStream({ text: "", agent_id: null, pending: body });
     try {
       const res = await fetch(`${BASE}/api/channels/${cid}/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: body }) });
+      if (res.status === 401) { onUnauthorized(); return; }
       const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = "";
       for (;;) {
         const { done, value } = await reader.read();

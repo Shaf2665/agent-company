@@ -20,6 +20,10 @@ import Files from "./pages/Files";
 import Providers from "./pages/Providers";
 import Browser from "./pages/Browser";
 import Ceo from "./pages/Ceo";
+import Login from "./pages/Login";
+import { useEffect, useState } from "react";
+import { api } from "./lib/api";
+import { authState } from "./lib/auth";
 
 function Gate() {
   const { ws, meta } = useStore();
@@ -51,11 +55,25 @@ function Gate() {
   );
 }
 
+const Spinner = () => <div className="min-h-screen bg-[#0B0F17] flex items-center justify-center"><div className="h-6 w-6 rounded-full border-2 border-sky-500 border-t-transparent animate-spin" /></div>;
+
+// Remote access: when the owner has set a password, nothing loads until they sign in.
+function AuthGate({ children }) {
+  const [st, setSt] = useState(null);
+  useEffect(() => {
+    api.get("/auth/status").then((r) => setSt(r.data)).catch(() => setSt({ required: false, signed_in: false }));
+  }, []);
+  if (!st) return <Spinner />;
+  authState.required = st.required;
+  if (st.required && !st.signed_in) return <Login />;
+  return children;
+}
+
 export default function App() {
   return (
     <div className="App dark">
       <BrowserRouter>
-        <StoreProvider><Gate /></StoreProvider>
+        <AuthGate><StoreProvider><Gate /></StoreProvider></AuthGate>
       </BrowserRouter>
       <Toaster theme="dark" position="bottom-right" />
     </div>
