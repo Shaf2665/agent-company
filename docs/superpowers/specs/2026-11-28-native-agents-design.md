@@ -106,7 +106,7 @@ New modules each do one job and reuse what exists: `cli._exec` for tree-killing,
 - **New `build_native(vendor, exe, model, prompt, workdir, session)`** returns the argv in the table above.
   - It returns `None` for a vendor that has no safe native form on this machine.
   - **Never:** `--dangerously-skip-permissions`, `--yolo`, `--allow-all` or `--force` without a sandbox. Never `--setting-sources project`. Never `--trust-folder`.
-  - **Antigravity task runs also get `--disable-slash-commands`.** The usage probe must not.
+  - **Do not add `--disable-slash-commands` to Antigravity runs.** Verified in phase 1: with it, agy warns "--mode plan has no effect while slash command expansion is disabled", so it would drop read-only plan mode. Prompts never start with "/", because they begin with the system prompt. The usage probe must not use it either.
 - **`sandbox_status(vendor) -> "os" | "rules" | "none"`** is worked out at detection from platform checks (OS build, kernel, `bwrap`, WSL), plus a one-time harmless smoke run per vendor that confirms a write outside the workspace is refused. The result is shown on Agent accounts.
 - **Per-agent `native` switch:**
   - on by default when the status is "os";

@@ -135,6 +135,9 @@ Rules:
 - Files the connector writes on user machines go inside **marked blocks**, with backups and an undo point. Never clobber a file that can't be parsed: skip it and report the skip.
 - Keep code minimal: no speculative abstractions, no extra configurability, short comments only. Small components, one page per file, reuse `common.jsx`.
 - Make concurrency safe with atomic DB claims. Never let a background failure crash the loop (log and continue).
+- **Task runs can always be stopped:** every CLI run is keyed by its task id (`cli.stop`) and every run is an asyncio task in `engine.jobs` (`engine.stop_task`). Stopping puts the task back in the queue with a `stopped` checkpoint and is not an error. Each read-only CLI run gets its own temporary folder under `<workdir>/runs`.
+- **Failure limits:** a task fails after 3 `error` checkpoints in every mode. A review counts only with an explicit `VERDICT: APPROVE|CHANGES`; one miss gets another review, two go to the owner (`escalation`, `reason: no_verdict`). A connector job with no result after `AGENTOS_CONNECTOR_TIMEOUT` (1800) + 300 s is expired and its task freed, and late results are ignored (`engine.connector_job_live`). Restarts requeue running work with a `handoff` checkpoint.
+- **Antigravity's prompt goes on stdin** as one `--input-format stream-json` user event. Never add `--disable-slash-commands` (it turns plan mode off).
 
 ---
 
