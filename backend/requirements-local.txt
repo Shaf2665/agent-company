@@ -18,3 +18,5 @@ graphifyy==0.9.108
 pytest
 pytest-xdist
 ruff
+ptyprocess>=0.7; sys_platform != "win32"
+pywinpty>=2.0.13; sys_platform == "win32"
