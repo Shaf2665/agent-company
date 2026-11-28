@@ -1,10 +1,16 @@
 import axios from "axios";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { onUnauthorized } from "./auth";
 
 // Empty when the backend serves the dashboard itself (the normal install builds with REACT_APP_SAME_ORIGIN): requests go to /api
 // on the same origin. The development server sets REACT_APP_BACKEND_URL to the backend instead.
 export const BASE = process.env.REACT_APP_SAME_ORIGIN ? "" : process.env.REACT_APP_BACKEND_URL || "";
 export const api = axios.create({ baseURL: `${BASE}/api` });
+// A 401 outside the sign-in routes means the session ended: AuthGate shows the sign-in page after the reload.
+api.interceptors.response.use((r) => r, (e) => {
+  if (e.response?.status === 401 && !String(e.config?.url || "").startsWith("/auth/")) onUnauthorized();
+  return Promise.reject(e);
+});
 
 export function usePoll(path, ms = 4000) {
   const [data, setData] = useState(null);

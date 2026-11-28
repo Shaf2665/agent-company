@@ -53,6 +53,129 @@ def test_pick_arm_and_unsupported():
     assert install.pick_mongo(FEED, "Linux", "x86_64", {"ID": "arch"}) is None
 
 
+CADDY = json.loads((Path(__file__).parent / "fixtures" / "caddy_release.json").read_text())
+
+
+def test_sslip_names():
+    assert install.sslip_name("203.0.113.5") == "203-0-113-5.sslip.io"
+    assert install.sslip_name("2a01:4f8::2") == "2a01-4f8--2.sslip.io"
+    with pytest.raises(ValueError):
+        install.sslip_name("example.com")
+
+
+def test_remote_target():
+    assert install.remote_target("tailscale") == ("tailscale", "")
+    assert install.remote_target(" Proxy ") == ("proxy", "")
+    assert install.remote_target("203.0.113.5") == ("domain", "203-0-113-5.sslip.io")
+    assert install.remote_target("Agents.Example.com") == ("domain", "agents.example.com")
+    for bad in ("https://x.com/a", "x.com/a", "two words", "", "localhost", "-bad.com"):
+        with pytest.raises(ValueError):
+            install.remote_target(bad)
+
+
+def test_caddyfile_text():
+    assert install.caddyfile("agents.example.com") == "agents.example.com {\n\treverse_proxy 127.0.0.1:8001\n}\n"
+
+
+def test_pick_caddy():
+    lin = install.pick_caddy(CADDY, "Linux", "x86_64")
+    assert lin["url"].endswith("_linux_amd64.tar.gz") and lin["checksums_url"].endswith("_checksums.txt")
+    assert lin["version"] == CADDY["tag_name"].lstrip("v") and lin["name"].endswith("_linux_amd64.tar.gz")
+    assert install.pick_caddy(CADDY, "Linux", "aarch64")["url"].endswith("_linux_arm64.tar.gz")
+    assert install.pick_caddy(CADDY, "Windows", "AMD64")["url"].endswith("_windows_amd64.zip")
+    assert install.pick_caddy(CADDY, "Linux", "mips") is None
+
+
+def test_read_remote_bad_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(install, "REMOTE_FILE", tmp_path / "remote.json")
+    assert install.read_remote() == {"mode": "off"}
+    (tmp_path / "remote.json").write_text("not json")
+    assert install.read_remote() == {"mode": "off"}
+    install.write_remote("domain", "a.example.com")
+    assert install.read_remote() == {"mode": "domain", "host": "a.example.com"}
+
+
+def test_backend_env_carries_home():
+    assert install.backend_env()["AGENTOS_HOME"] == str(install.HOME)
+
+
+def _password_home(tmp_path, monkeypatch, env=None, tty=True):
+    monkeypatch.setattr(install, "HOME", tmp_path)
+    monkeypatch.setattr(install, "AUTH_FILE", tmp_path / "auth.json")
+    monkeypatch.delenv("AGENTOS_PASSWORD", raising=False)
+    if env is not None:
+        monkeypatch.setenv("AGENTOS_PASSWORD", env)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: tty, raising=False)
+
+
+def test_unattended_remote_needs_password(tmp_path, monkeypatch):
+    _password_home(tmp_path, monkeypatch)
+    assert install.set_password(interactive=False) is False
+    assert not (tmp_path / "auth.json").exists()
+
+
+def test_password_too_short(tmp_path, monkeypatch):
+    _password_home(tmp_path, monkeypatch, env="short")
+    assert install.set_password(interactive=False) is False
+    assert not (tmp_path / "auth.json").exists()
+
+
+def test_password_from_env_is_written(tmp_path, monkeypatch):
+    _password_home(tmp_path, monkeypatch, env="long-enough-password")
+    assert install.set_password(interactive=False) is True
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import auth
+    assert auth.Auth(tmp_path).check_password("long-enough-password", "1.1.1.1") == (True, 0)
+
+
+def test_caddy_checksum_match(tmp_path):
+    import hashlib
+    f = tmp_path / "caddy_2.11.9_linux_amd64.tar.gz"
+    f.write_bytes(b"caddy archive")
+    good = hashlib.sha512(b"caddy archive").hexdigest()
+    sums = f"{'0' * 128}  caddy_2.11.9_windows_amd64.zip\n{good}  caddy_2.11.9_linux_amd64.tar.gz\n"
+    assert install.sha512_ok(f, sums, f.name)
+    assert not install.sha512_ok(f, sums.replace(good, "1" * 128), f.name)
+    assert not install.sha512_ok(f, f"{'0' * 128}  other.tar.gz\n", f.name)
+
+
+def test_remote_url_modes(tmp_path, monkeypatch):
+    import subprocess as sp
+    monkeypatch.setattr(install, "REMOTE_FILE", tmp_path / "remote.json")
+    assert install.remote_url() is None
+    install.write_remote("domain", "h.example.com")
+    assert install.remote_url() == "https://h.example.com"
+    install.write_remote("proxy")
+    assert install.remote_url() is None
+    install.write_remote("tailscale")
+    monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: sp.CompletedProcess(a, 0, stdout='{"Self": {"DNSName": "vps.tail1234.ts.net."}}', stderr=""))
+    assert install.remote_url() == "https://vps.tail1234.ts.net"
+
+
+def test_remote_off_keeps_password_while_still_reachable(tmp_path, monkeypatch):
+    _password_home(tmp_path, monkeypatch, env="long-enough-password")
+    monkeypatch.setattr(install, "REMOTE_FILE", tmp_path / "remote.json")
+    install.set_password(interactive=False)
+    install.write_remote("tailscale")
+    monkeypatch.setattr(install, "YES", True)                     # unattended: would remove the password by default
+    monkeypatch.setattr(install, "kill", lambda *a: False)
+    monkeypatch.setattr(install, "privileged", lambda *a, **k: False)
+    monkeypatch.setattr(install, "run", lambda *a, **k: False)    # 'tailscale serve off' refused
+    monkeypatch.setattr(install, "tailscale_serving", lambda: True)
+    install.remote_off()
+    assert (tmp_path / "auth.json").exists()                     # still reachable over the tailnet: the password stays
+    monkeypatch.setattr(install, "tailscale_serving", lambda: False)
+    install.write_remote("tailscale")
+    install.remote_off()
+    assert not (tmp_path / "auth.json").exists()
+
+
+def test_caddy_failure_does_not_stop_agentos(tmp_path, monkeypatch):
+    monkeypatch.setattr(install, "CADDY", tmp_path / "missing-caddy")
+    monkeypatch.setattr(install, "install_caddy", lambda: False)
+    assert install.ensure_caddy() == "failed"                     # a warning, not a stop: the dashboard still starts
+
+
 def test_files_hash_changes_with_content(tmp_path):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.js").write_text("one")

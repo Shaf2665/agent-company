@@ -390,7 +390,8 @@ async def file_bytes(fid, version=None):
 @router.get("/files/{fid}/download")
 async def download_file(fid: str, version: Optional[int] = None):
     f, data = await file_bytes(fid, version)
-    return Response(content=data, media_type=f["content_type"], headers={"Content-Disposition": f'inline; filename="{f["name"]}"'})
+    return Response(content=data, media_type=f["content_type"], headers={"Content-Disposition": f'inline; filename="{f["name"]}"',
+                                                                       "Content-Security-Policy": "sandbox"})  # an HTML file opened here can't act as the dashboard
 
 
 @router.delete("/files/{fid}")

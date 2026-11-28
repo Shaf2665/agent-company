@@ -7,10 +7,13 @@
     agentos status               what is running and what was found
     agentos update               get the latest version and rebuild what changed
     agentos autostart on|off     start AgentOS when you log in
+    agentos remote on|off        open AgentOS to your other devices (HTTPS + your password), or close it again
+    agentos password             set or change the owner's password (signs out every browser)
 
 Type `agentos` as .\agentos in Windows PowerShell and ./agentos on Linux; `python install.py <command>` works everywhere.
 Options: --background, --no-browser, --dev (dashboard dev server on :3000), --docker (MongoDB in Docker),
---with-emergent (built-in Emergent models), --no-env (leave backend/.env to you), --yes (accept every default).
+--with-emergent (built-in Emergent models), --no-env (leave backend/.env to you), --yes (accept every default),
+--remote <domain|ip|tailscale|proxy> (turn on remote access without questions; the password comes from AGENTOS_PASSWORD).
 """
 import argparse
 import hashlib
@@ -50,6 +53,9 @@ AGENTS = {"Claude Code": ("claude", "npm install -g @anthropic-ai/claude-code"),
           "Cursor": ("cursor-agent", "see cursor.com/cli")}
 BACKEND_ENV = f'MONGO_URL="mongodb://localhost:{MONGO_PORT}"\nDB_NAME="agentos"\nCORS_ORIGINS="*"\n'
 YES = False  # --yes: accept every default without asking
+# remote access (agentos remote on): the password file switches the login on; remote.json only drives HTTPS (Caddy/Tailscale)
+REMOTE_FILE, AUTH_FILE, CADDY_HOME = HOME / "remote.json", HOME / "auth.json", HOME / "caddy"
+CADDY_RELEASES = "https://api.github.com/repos/caddyserver/caddy/releases/latest"
 
 
 # ---------- small helpers ----------
@@ -416,6 +422,299 @@ def ensure_mongo(docker=False, start=True):
     return "started"
 
 
+# ---------- remote access: names and settings ----------
+def auth_module():
+    """backend/auth.py: standard library only, so the system Python can use it to write the password file."""
+    if str(BACKEND) not in sys.path:
+        sys.path.insert(0, str(BACKEND))
+    import auth
+    return auth
+
+
+def backend_env():
+    """The backend finds the password and remote settings through AGENTOS_HOME, like this installer does."""
+    return {**os.environ, "AGENTOS_HOME": str(HOME)}
+
+
+def read_remote():
+    try:
+        data = json.loads(REMOTE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and data.get("mode") in ("domain", "tailscale", "proxy") else {"mode": "off"}
+    except (OSError, ValueError):
+        return {"mode": "off"}
+
+
+def write_remote(mode, host=""):
+    HOME.mkdir(parents=True, exist_ok=True)
+    REMOTE_FILE.write_text(json.dumps({"mode": mode, "host": host} if host else {"mode": mode}), encoding="utf-8")
+
+
+def sslip_name(ip):
+    """A free DNS name for a bare IP address (sslip.io answers with the IP written in the name), so HTTPS works without a domain."""
+    import ipaddress
+    addr = ipaddress.ip_address(ip.strip())
+    return f"{addr.compressed.replace('.', '-').replace(':', '-')}.sslip.io"
+
+
+def remote_target(value):
+    """What the owner typed -> (mode, host)."""
+    import ipaddress
+    import re
+    v = (value or "").strip().lower()
+    if v in ("tailscale", "proxy"):
+        return v, ""
+    try:
+        ipaddress.ip_address(v)
+        return "domain", sslip_name(v)
+    except ValueError:
+        pass
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if not re.fullmatch(rf"{label}(?:\.{label})+", v):
+        raise ValueError(f"'{value}' is not a domain name or an IP address (type it without https:// or a path)")
+    return "domain", v
+
+
+def caddyfile(host):
+    return f"{host} {{\n\treverse_proxy 127.0.0.1:{PORT}\n}}\n"
+
+
+def pick_caddy(release, system, machine):
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine.lower())
+    ext = {"Linux": "linux_{}.tar.gz", "Windows": "windows_{}.zip"}.get(system)
+    if not arch or not ext:
+        return None
+    version = release["tag_name"].lstrip("v")
+    assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", [])}
+    name, sums = f"caddy_{version}_{ext.format(arch)}", f"caddy_{version}_checksums.txt"
+    if name not in assets or sums not in assets:
+        return None
+    return {"version": version, "name": name, "url": assets[name], "checksums_url": assets[sums]}
+
+
+def password_from_env_or_stdin():
+    if os.environ.get("AGENTOS_PASSWORD"):
+        return os.environ["AGENTOS_PASSWORD"]
+    if not sys.stdin.isatty():
+        line = sys.stdin.readline().rstrip("\r\n")
+        return line or None
+    return None
+
+
+def set_password(interactive):
+    """Sets the owner's password (asked twice in a terminal; else from AGENTOS_PASSWORD or standard input)."""
+    auth = auth_module()
+    for _ in range(3 if interactive else 1):
+        if interactive:
+            import getpass
+            pw = getpass.getpass(f"   Choose a password for AgentOS (at least {auth.MIN_PASSWORD} characters): ")
+            if pw != getpass.getpass("   Type it again: "):
+                say("   The two passwords differ.")
+                continue
+        else:
+            pw = password_from_env_or_stdin()
+            if pw is None:
+                say("   No password given: set AGENTOS_PASSWORD, pipe it in, or run this in a terminal.")
+                return False
+        if len(pw) < auth.MIN_PASSWORD:
+            say(f"   Too short: use at least {auth.MIN_PASSWORD} characters.")
+            continue
+        auth.write_auth(HOME, pw)
+        return True
+    return False
+
+
+# ---------- remote access: HTTPS in front of AgentOS ----------
+CADDY = CADDY_HOME / ("caddy.exe" if WIN else "caddy")
+
+
+def sha512_ok(path, checksums, name):
+    want = None
+    for line in checksums.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[-1].lstrip("*") == name:
+            want = parts[0].lower()
+    if not want:
+        return False
+    h = hashlib.sha512()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest() == want
+
+
+def install_caddy():
+    """Downloads Caddy (a single program that gets free HTTPS certificates and renews them) into ~/.agentos/caddy."""
+    try:
+        req = urllib.request.Request(CADDY_RELEASES, headers={"Accept": "application/vnd.github+json", "User-Agent": "agentos-installer"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            pick = pick_caddy(json.load(r), platform.system(), platform.machine())
+        if not pick:
+            say("   Caddy has no build for this computer.")
+            return False
+        with urllib.request.urlopen(pick["checksums_url"], timeout=30) as r:
+            sums = r.read().decode("utf-8", "replace")
+        say(f"   Downloading Caddy {pick['version']}...")
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / pick["name"]
+            download(pick["url"], archive)
+            if not sha512_ok(archive, sums, pick["name"]):
+                say("   The Caddy download did not match its published checksum, so it was not installed.")
+                return False
+            CADDY_HOME.mkdir(parents=True, exist_ok=True)
+            if pick["name"].endswith(".zip"):
+                with zipfile.ZipFile(archive) as z, z.open("caddy.exe") as src, open(CADDY, "wb") as out:
+                    shutil.copyfileobj(src, out)
+            else:
+                with tarfile.open(archive) as t:
+                    src = t.extractfile("caddy")
+                    with open(CADDY, "wb") as out:
+                        shutil.copyfileobj(src, out)
+                CADDY.chmod(0o755)
+        return True
+    except (OSError, ValueError, KeyError, tarfile.TarError, zipfile.BadZipFile) as e:
+        say(f"   Could not download Caddy: {e}")
+        return False
+
+
+def caddy_env():
+    # certificates and Caddy's own settings stay inside ~/.agentos/caddy
+    return {**os.environ, "XDG_DATA_HOME": str(CADDY_HOME / "data"), "XDG_CONFIG_HOME": str(CADDY_HOME / "config")}
+
+
+def ensure_caddy():
+    """Starts Caddy in front of AgentOS for the domain in remote.json (or reloads it when it already runs). A failure is a
+    warning: AgentOS itself still starts, for this machine and for connectors."""
+    if not CADDY.exists() and not install_caddy():
+        say("   Warning: Caddy could not be installed, so HTTPS for other devices is not available. Run: agentos remote off")
+        return "failed"
+    conf = CADDY_HOME / "Caddyfile"
+    conf.write_text(caddyfile(read_remote().get("host", "")), encoding="utf-8")
+    pid = read_text(RUN / "caddy.pid")
+    if pid.isdigit() and ours(int(pid), "caddy"):
+        run([str(CADDY), "reload", "--config", str(conf), "--adapter", "caddyfile"], quiet=True, env=caddy_env())
+        return "running"
+    proc = detached([str(CADDY), "run", "--config", str(conf), "--adapter", "caddyfile"], "caddy.log", env=caddy_env())
+    remember("caddy", proc)
+    wait_for(lambda: listening(443) or proc.poll() is not None, 30)
+    time.sleep(2)  # another program may already hold port 443: Caddy then exits right away
+    if proc.poll() is not None or not listening(443):
+        (RUN / "caddy.pid").unlink(missing_ok=True)
+        say(f"   Warning: Caddy (HTTPS) did not start, so other devices cannot reach AgentOS. See {LOGS / 'caddy.log'}:"
+            " ports 80 and 443 must be free and allowed.")
+        return "failed"
+    return "started"
+
+
+def remote_url():
+    r = read_remote()
+    if r["mode"] == "domain" and r.get("host"):
+        return f"https://{r['host']}"
+    if r["mode"] == "tailscale":
+        try:
+            out = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=15)
+            name = json.loads(out.stdout)["Self"]["DNSName"].rstrip(".")
+            return f"https://{name}" if name else None
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            return None
+    return None
+
+
+def privileged(cmd, why, interactive):
+    """Runs a command that needs root: asked first in a terminal; unattended only when sudo needs no password."""
+    sudo = [] if WIN or os.geteuid() == 0 else ["sudo"]
+    shown = " ".join(sudo + cmd)
+    if interactive:
+        if not ask(f"{why}. Run '{shown}'?", True):
+            say(f"   Skipped. Run it yourself later: {shown}")
+            return False
+        return run(sudo + cmd)
+    if sudo and not run(["sudo", "-n", "true"], quiet=True):
+        say(f"   Run this yourself (it needs sudo): {shown}")
+        return False
+    return run(sudo + cmd, quiet=True)
+
+
+def remote_on(target, interactive):
+    step("Remote access")
+    if not target:
+        if not interactive:
+            fail("Say where AgentOS will be reached, for example: --remote agents.example.com (or an IP, tailscale, proxy)")
+        target = input("   Your domain or this server's public IP (or 'tailscale', or 'proxy' if you have your own nginx/Cloudflare): ")
+    try:
+        mode, host = remote_target(target)
+    except ValueError as e:
+        fail(str(e))
+    if mode == "domain" and not host.endswith(".sslip.io"):
+        try:
+            addrs = sorted({i[4][0] for i in socket.getaddrinfo(host, 443)})
+            say(f"   {host} points to {', '.join(addrs)}. Make sure that is this server.")
+        except socket.gaierror:
+            say(f"   {host} does not resolve yet. Point it at this server's IP (a DNS A record), or no certificate can be issued.")
+            if interactive and not ask("Continue anyway?", False):
+                fail("Remote access was not turned on.")
+    if not AUTH_FILE.exists():
+        say("   Other devices will need a password to open AgentOS.")
+        if not set_password(interactive):
+            fail("No password, so remote access stays off.")
+    if mode == "domain":
+        if not CADDY.exists() and not install_caddy():
+            fail("Caddy could not be installed, so HTTPS cannot be set up. Use 'proxy' with your own web server instead.")
+        if not WIN:
+            privileged(["setcap", "cap_net_bind_service=+ep", str(CADDY)], "Caddy needs permission to use ports 80 and 443", interactive)
+            if shutil.which("ufw"):
+                privileged(["ufw", "allow", "80,443/tcp"], "Allow ports 80 and 443 in this server's firewall (ufw)", interactive)
+        say("   Also allow ports 80 and 443 in your VPS provider's firewall, if it has one.")
+    elif mode == "tailscale":
+        if not shutil.which("tailscale") or not run(["tailscale", "status"], quiet=True):
+            fail("Tailscale is not installed or not connected here. Install it (https://tailscale.com/download), run 'tailscale up', then try again.")
+        out = subprocess.run(["tailscale", "serve", "--bg", str(PORT)], capture_output=True, text=True)
+        if out.returncode != 0 and not (not WIN and privileged(["tailscale", "serve", "--bg", str(PORT)], "tailscale serve needs permission", interactive)):
+            say((out.stdout + out.stderr).strip())
+            fail("tailscale serve did not start. If the message mentions HTTPS, enable it with the link above, then try again.")
+    else:
+        say(f"   Point your proxy at http://127.0.0.1:{PORT}. Serve it over HTTPS: browsers send the sign-in cookie only over HTTPS.")
+    write_remote(mode, host)
+    step("Start after a reboot")
+    autostart(True)
+    if WIN:
+        say("   On Windows, AgentOS starts when you log in. On a dedicated server, turn on automatic sign-in so it starts after a reboot.")
+    else:
+        import getpass
+        privileged(["loginctl", "enable-linger", getpass.getuser()], "So AgentOS starts after a reboot without anyone logging in", interactive)
+    if mode == "domain" and api_up():
+        ensure_caddy()
+    url = remote_url()
+    say(f"\nOpen {url} and sign in with your password." if url else "\nRemote access is on: sign in with your password at the address your proxy serves.")
+    if mode == "domain":
+        say("   The first visit can take a minute while the certificate is issued.")
+
+
+def tailscale_serving():
+    """True while `tailscale serve` still forwards to AgentOS."""
+    try:
+        out = subprocess.run(["tailscale", "serve", "status"], capture_output=True, text=True, timeout=15)
+        return f"127.0.0.1:{PORT}" in out.stdout or f"localhost:{PORT}" in out.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def remote_off():
+    step("Remote access")
+    mode = read_remote()["mode"]
+    kill("caddy", "caddy")
+    if mode == "tailscale" and not run(["tailscale", "serve", "--https=443", "off"], quiet=True) and not WIN:
+        privileged(["tailscale", "serve", "--https=443", "off"], "tailscale serve needs permission to stop", sys.stdin.isatty() and not YES)
+    write_remote("off")
+    # the password goes only once nothing outside can reach AgentOS any more
+    still_open = (mode == "domain" and listening(443) and (RUN / "caddy.pid").exists()) or (mode == "tailscale" and tailscale_serving())
+    if still_open:
+        say("   AgentOS can still be reached from other devices, so the password was kept. Stop that first, then run this again.")
+    elif AUTH_FILE.exists() and ask("Also remove the password? AgentOS will then only be reachable from this computer", True):
+        AUTH_FILE.unlink()
+        say("   Password removed.")
+    say("   Remote access is off." if not still_open else "   Remote access is switched off in AgentOS's settings.")
+
+
 # ---------- installation ----------
 def check(quiet=False):
     """What is on this machine. Returns the list of things that block installation."""
@@ -455,7 +754,12 @@ def backend_deps(with_emergent):
     run([str(VENV_PY), "-m", "pip", "install", "-q", "--upgrade", "pip"], quiet=True)
     for req in reqs:
         extra = ["--extra-index-url", PIP_INDEX] if req.name == "requirements-emergent.txt" else []
-        if not run([str(VENV_PY), "-m", "pip", "install", "-q", "-r", req.name] + extra, cwd=BACKEND):
+        cmd = [str(VENV_PY), "-m", "pip", "install", "-q", "-r", req.name] + extra
+        ok = run(cmd, cwd=BACKEND)
+        if not ok:
+            say("   Retrying once (a download may have dropped)...")
+            ok = run(cmd, cwd=BACKEND)
+        if not ok:
             fail(f"Installing {req.name} failed. The message above says why (often: no internet connection).")
     stamp.write_text(want)
     say("   Ready.")
@@ -576,7 +880,7 @@ def autostart(on):
         SYSTEMD_UNIT.parent.mkdir(parents=True, exist_ok=True)
         # the coding agents live on this user's PATH (~/.local/bin, npm global): give the service the same PATH
         SYSTEMD_UNIT.write_text("[Unit]\nDescription=AgentOS\nAfter=network-online.target\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\n"
-                                f"Environment=PATH={os.environ.get('PATH', '')}\nExecStart={program} {args} --no-browser\n"
+                                f"Environment=PATH={os.environ.get('PATH', '')}\nEnvironment=AGENTOS_HOME={HOME}\nExecStart={program} {args} --no-browser\n"
                                 f"ExecStop={program} \"{ROOT / 'install.py'}\" stop\n\n[Install]\nWantedBy=default.target\n", encoding="utf-8")
         run(["systemctl", "--user", "daemon-reload"], quiet=True)
         ok = run(["systemctl", "--user", "enable", "agentos.service"], quiet=True)
@@ -617,6 +921,8 @@ def cmd_install(a):
     build_dashboard()
     step("Database")
     say(f"   MongoDB: {ensure_mongo(a.docker, start=False)}")
+    if a.remote or ask("Will you open AgentOS from other devices (a VPS, your phone)?", False):
+        remote_on(a.remote, interactive=sys.stdin.isatty() and not YES)
     step("Shortcuts")
     if ask("Add AgentOS to the Start menu / applications menu and the desktop?", True):
         shortcuts()
@@ -643,6 +949,8 @@ def cmd_start(a):
     if not a.dev and not (BUILD / "index.html").exists():
         fail("The dashboard has not been built. Run the install again.")
     if api_up():
+        if read_remote()["mode"] == "domain":
+            ensure_caddy()
         say(f"AgentOS is already running: {URL}")
         if not a.no_browser:
             webbrowser.open(URL)
@@ -650,8 +958,9 @@ def cmd_start(a):
     if listening(PORT):
         fail(f"Port {PORT} is used by another program. Close it and try again.")
     started_db = ensure_mongo(a.docker) == "started" and not a.docker
+    started_caddy = read_remote()["mode"] == "domain" and ensure_caddy() == "started"
     if a.background and not a.dev:
-        remember("backend", detached(backend_cmd(), "backend.log", cwd=BACKEND))
+        remember("backend", detached(backend_cmd(), "backend.log", cwd=BACKEND, env=backend_env()))
         if not wait_for(api_up, 90):
             fail(f"The backend did not start. See {LOGS / 'backend.log'}")
         say(f"AgentOS is running at {URL}")
@@ -662,7 +971,7 @@ def cmd_start(a):
     api = web = None
     try:
         step("Starting")
-        api = subprocess.Popen(backend_cmd(), cwd=BACKEND)
+        api = subprocess.Popen(backend_cmd(), cwd=BACKEND, env=backend_env())
         remember("backend", api)
         if not wait_for(lambda: api_up() or api.poll() is not None, 90) or api.poll() is not None:
             fail("The backend did not start. Its message is shown above.")
@@ -687,10 +996,12 @@ def cmd_start(a):
         (RUN / "backend.pid").unlink(missing_ok=True)
         if started_db:  # only the database this run started; one that was already running stays up
             kill("mongod", "mongod")
+        if started_caddy:
+            kill("caddy", "caddy")
 
 
 def cmd_stop(a):
-    stopped = [n for n, w in (("backend", "python"), ("mongod", "mongod")) if kill(n, w)]
+    stopped = [n for n, w in (("backend", "python"), ("caddy", "caddy"), ("mongod", "mongod")) if kill(n, w)]
     if stopped:
         say(f"Stopped: {', '.join(stopped)}.")
     elif api_up():
@@ -707,6 +1018,9 @@ def cmd_status(a):
     say(f"Installed:  {'yes' if VENV_PY.exists() and (BUILD / 'index.html').exists() else 'no'}"
         + ("" if dashboard_current() else "  (dashboard out of date: run update)" if (BUILD / "index.html").exists() else ""))
     say(f"Autostart:  {'on' if autostart_enabled() else 'off'}")
+    mode = read_remote()["mode"]
+    shown = {"off": "off", "proxy": f"through your own proxy, to http://127.0.0.1:{PORT}"}.get(mode) or f"{remote_url() or 'address unknown'} ({mode})"
+    say(f"Remote:     {shown}" + ("  (password set)" if AUTH_FILE.exists() else ""))
     found = [name for name, (exe, _) in AGENTS.items() if shutil.which(exe)]
     say(f"Coding agents: {', '.join(found) or 'none found'}")
     say(f"Logs:       {LOGS}")
@@ -733,6 +1047,23 @@ def cmd_update(a):
     say("\nUp to date.")
 
 
+def cmd_remote(a):
+    if a.value not in ("on", "off"):
+        fail("Use:  remote on   or   remote off")
+    if a.value == "off":
+        remote_off()
+    else:
+        remote_on(a.remote, interactive=sys.stdin.isatty() and not YES)
+
+
+def cmd_password(a):
+    step("Owner password (protects the dashboard when other devices can open it)")
+    if set_password(interactive=sys.stdin.isatty() and not YES):
+        say("   Password set. Every browser is signed out and must sign in again.")
+    else:
+        fail("The password was not changed.")
+
+
 def cmd_autostart(a):
     if a.value not in ("on", "off"):
         fail("Use:  autostart on   or   autostart off")
@@ -742,8 +1073,8 @@ def cmd_autostart(a):
 def main():
     global YES
     ap = argparse.ArgumentParser(description="Install and run AgentOS.")
-    ap.add_argument("command", nargs="?", default="install", choices=["install", "start", "stop", "status", "update", "autostart", "check"])
-    ap.add_argument("value", nargs="?", help="on or off, for autostart")
+    ap.add_argument("command", nargs="?", default="install", choices=["install", "start", "stop", "status", "update", "autostart", "remote", "password", "check"])
+    ap.add_argument("value", nargs="?", help="on or off, for autostart and remote")
     ap.add_argument("--start", action="store_true", help=argparse.SUPPRESS)  # older spelling of `start`
     ap.add_argument("--check", action="store_true", help=argparse.SUPPRESS)  # older spelling of `check`
     ap.add_argument("--background", action="store_true", help="run without a window")
@@ -753,6 +1084,7 @@ def main():
     ap.add_argument("--with-emergent", action="store_true", help="also install the built-in Emergent models")
     ap.add_argument("--no-env", action="store_true", help="do not create backend/.env")
     ap.add_argument("--yes", "-y", action="store_true", help="accept every default without asking")
+    ap.add_argument("--remote", metavar="TARGET", help="open AgentOS to other devices: a domain, this server's public IP, tailscale or proxy")
     a = ap.parse_args()
     YES = a.yes
     refresh_path()
@@ -761,7 +1093,8 @@ def main():
         missing = check()
         say("\nEverything needed is here." if not missing else "\nMissing:\n" + "\n".join(f" - {m}" for m in missing))
         return
-    {"install": cmd_install, "start": cmd_start, "stop": cmd_stop, "status": cmd_status, "update": cmd_update, "autostart": cmd_autostart}[command](a)
+    {"install": cmd_install, "start": cmd_start, "stop": cmd_stop, "status": cmd_status, "update": cmd_update, "autostart": cmd_autostart,
+     "remote": cmd_remote, "password": cmd_password}[command](a)
 
 
 if __name__ == "__main__":

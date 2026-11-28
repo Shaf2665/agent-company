@@ -8,7 +8,7 @@ This guide gets the app running on your own computer and walks you through every
 |---|---|
 | 1 | What you need installed |
 | 2 | Installing (one line on Windows or Linux) |
-| 3 | Starting and stopping |
+| 3 | Starting, stopping, updating, and opening it from other devices (a VPS) |
 | 4 | First run: the wizard |
 | 5 | Using every feature |
 | 6 | A ten-minute test |
@@ -114,6 +114,8 @@ cd ~/agent-company
 | `agentos status` | Is it running, is start-on-login on, which coding agents were found, where the logs are |
 | `agentos update` | Download the latest version, reinstall and rebuild only what changed, restart if it was running |
 | `agentos autostart on` / `off` | Start AgentOS when you log in (Windows Startup folder; a systemd user service on Linux) |
+| `agentos remote on` / `off` | Open AgentOS to your other devices with HTTPS and a password, or close it again (below) |
+| `agentos password` | Set or change the owner's password; every browser is signed out |
 
 AgentOS always runs at <http://localhost:8001>. Logs are in `~/.agentos/logs/`.
 
@@ -128,6 +130,43 @@ Run `agentos update`. It downloads the latest version, reinstalls only what chan
 3. Delete the project folder (`~/agent-company`) and `~/.agentos`. The second one holds the database, so this deletes your company's data.
 
 Python, Node.js and Git stay installed; remove them with winget or your package manager if you no longer need them.
+
+### Opening AgentOS from other devices (a VPS)
+
+Run AgentOS on a server that is always on, and open it from your laptop or phone. You are the only user; other devices sign in with your password.
+
+1. **Install AgentOS on the server** with the Linux one-liner from section 2. When it asks "Will you open AgentOS from other devices?", answer **y**. On a machine where it is already installed, run `./agentos remote on`.
+2. **Say how it will be reached:**
+   - **Your domain** (for example `agents.example.com`). First add a DNS **A record** pointing the domain at the server's IP.
+   - **The server's public IP** (for example `203.0.113.5`). AgentOS uses the free name `203-0-113-5.sslip.io`, so you still get HTTPS without a domain.
+   - **`tailscale`**: install [Tailscale](https://tailscale.com/download) on the server and on your devices, and run `tailscale up` on the server first. AgentOS is then reachable only from your own devices.
+   - **`proxy`**: if you already run nginx or Cloudflare, point it at `http://127.0.0.1:8001` and serve it over HTTPS. AgentOS only adds the password.
+3. **Choose a password** (at least 10 characters). It is asked twice.
+4. **Allow what it asks for.** On Linux it asks for `sudo` once each to:
+   - let its HTTPS program (Caddy) use ports 80 and 443;
+   - open those ports in `ufw`;
+   - keep AgentOS running after a reboot without anyone logging in.
+
+   For a domain or IP, also allow ports **80 and 443** in your VPS provider's firewall (their web console).
+5. **Open the address it prints** (for example `https://agents.example.com`) and sign in. The first visit can take a minute while the free certificate is issued.
+
+Afterwards:
+- `agentos status` shows the address.
+- `agentos password` changes the password and signs out every browser.
+- **Settings → Sign out** signs out the browser you are using.
+- `agentos remote off` closes remote access again and offers to remove the password.
+
+**Setting up a server without questions** (scripts, cloud-init):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Shaf2665/agent-company/main/scripts/bootstrap.sh | AGENTOS_PASSWORD='a long password' bash -s -- --yes --remote agents.example.com
+```
+
+**Good to know:**
+- On a **Windows** server, AgentOS starts when someone logs in. Turn on automatic sign-in if it must come back after a reboot by itself.
+- The coding agents must be installed and signed in **on the server**: sign in to them over SSH, the same way as on your own computer.
+- **Connector machines** reach the server at its new address. With Tailscale they must join the same tailnet.
+- In the **Agent Browser**, a page can either run its scripts or be inspected, one at a time. This is so a page you open can never act with your sign-in.
 
 The first time memory is used, the backend downloads a small search model (about 100 MB), so it needs internet once.
 
@@ -300,6 +339,11 @@ Do these in order. Each one names what you should see.
 | `pip install -r requirements.txt` fails | Use `requirements-local.txt` (README section 3). |
 | The dashboard shows a blank page or network errors | `frontend\.env` is missing, or the backend is not running on port 8001. |
 | Port already in use | Another copy is still running. Close the old terminal, or stop the process using the port. |
+| Remote access: a certificate error, or the address does not load | The domain must point at this server, and ports 80 and 443 must be open, also in your VPS provider's firewall. Details: `~/.agentos/logs/caddy.log`. |
+| Forgot the remote password | Run `agentos password` on the server. |
+| After signing in you are back on the sign-in page | Open the `https://` address that `agentos status` shows: the sign-in only works over HTTPS. |
+| Tailscale: "serve" fails or mentions HTTPS | Enable HTTPS for your tailnet with the link Tailscale prints, then run `agentos remote on` again. |
+| The server rebooted and AgentOS did not come back (Linux) | Run `sudo loginctl enable-linger $USER` once, then `agentos autostart on`. |
 
 ---
 
@@ -310,7 +354,7 @@ cd backend
 .venv\Scripts\activate
 
 # no database or server needed
-python -m pytest tests/test_install.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py -n 0
+python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py -n 0
 
 # needs MongoDB running
 $env:MONGO_URL = "mongodb://localhost:27017"

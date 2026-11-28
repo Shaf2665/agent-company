@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response, HTMLResponse
 from pydantic import BaseModel
 
+import auth
 import engine
 import storage
 from engine import activity, post_message, project_channel
@@ -61,19 +62,43 @@ def inject(html, base):
     return tag + BRIDGE + html
 
 
+# With a password set, pages shown here must never run scripts with the dashboard's origin: they could call /api with the
+# owner's cookie. The browser enforces this header whatever the iframe asks for: scripts in a sealed origin of their own,
+# or the same origin (for the inspector) with no scripts.
+SANDBOX_SEALED = "sandbox allow-scripts allow-forms allow-popups allow-modals"
+SANDBOX_INSPECT = "sandbox allow-same-origin"
+
+
+def _csp(inspect):
+    return {"Content-Security-Policy": SANDBOX_INSPECT if inspect else SANDBOX_SEALED} if auth.shared().required() else {}
+
+
 @router.get("/proxy")
-async def proxy(url: str = Query(...)):
+async def proxy(url: str = Query(...), inspect: int = 0):
     r = await fetch(url)
     data = r.content[:MAX_BYTES]
     ctype = r.headers.get("content-type", "application/octet-stream")
     if "text/html" in ctype:
         html = data.decode(r.encoding or "utf-8", "ignore")
-        return HTMLResponse(inject(html, str(r.url)), status_code=r.status_code, headers={"X-AgentOS-Final-Url": str(r.url)})
-    return Response(content=data, media_type=ctype, status_code=r.status_code)
+        return HTMLResponse(inject(html, str(r.url)), status_code=r.status_code, headers={"X-AgentOS-Final-Url": str(r.url), **_csp(inspect)})
+    return Response(content=data, media_type=ctype, status_code=r.status_code, headers=_csp(inspect))
+
+
+def preview_base(pid):
+    """The address agent-built pages are opened from. Its key lets a sealed page load its own css/js/images (they carry no cookie)."""
+    return f"/api/browser/p/{auth.shared().preview_key(pid)}/{pid}/"
+
+
+@router.get("/p/{key}/{pid}/{path:path}")
+async def project_preview(key: str, pid: str, path: str, inspect: int = 0):
+    res = await project_file(pid, path, inspect)  # the key was checked by auth.AuthMiddleware
+    if auth.shared().required():
+        res.headers["Access-Control-Allow-Origin"] = "*"  # module scripts from a sealed (opaque-origin) page need it
+    return res
 
 
 @router.get("/project/{pid}/{path:path}")
-async def project_file(pid: str, path: str):
+async def project_file(pid: str, path: str, inspect: int = 0):
     """Serves the latest version of a project drive file by path so relative links (css/js/images) resolve."""
     path = path.strip("/") or "index.html"
     folder, name = ("/" + path.rsplit("/", 1)[0], path.rsplit("/", 1)[1]) if "/" in path else ("/", path)
@@ -87,8 +112,8 @@ async def project_file(pid: str, path: str):
         if low.endswith(ext):
             ctype = ct
     if ctype == "text/html":
-        return HTMLResponse(inject(data.decode("utf-8", "ignore"), ""))
-    return Response(content=data, media_type=ctype)
+        return HTMLResponse(inject(data.decode("utf-8", "ignore"), ""), headers=_csp(inspect))
+    return Response(content=data, media_type=ctype, headers=_csp(inspect))
 
 
 @router.get("/pages")
@@ -96,7 +121,7 @@ async def project_pages(project_id: str):
     p = await db().projects.find_one({"id": project_id}, {"_id": 0, "preview_url": 1})
     files = await db().files.find({"project_id": project_id, "is_deleted": False, "name": {"$regex": r"\.html?$", "$options": "i"}},
                                   {"_id": 0, "folder": 1, "name": 1, "updated_by": 1, "version": 1}).to_list(100)
-    return {"preview_url": (p or {}).get("preview_url", ""),
+    return {"preview_url": (p or {}).get("preview_url", ""), "base": preview_base(project_id),
             "files": [{"path": f"{f['folder'].rstrip('/')}/{f['name']}".lstrip("/"), "by": f.get("updated_by"), "version": f["version"]} for f in files]}
 
 

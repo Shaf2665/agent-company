@@ -16,11 +16,11 @@ from fastapi.responses import StreamingResponse, PlainTextResponse, Response
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel
 from pymongo import ASCENDING, DESCENDING, IndexModel
-from starlette.middleware.cors import CORSMiddleware
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
+import auth  # noqa: E402
 import engine  # noqa: E402
 import cli  # noqa: E402
 import memory  # noqa: E402
@@ -66,7 +66,8 @@ async def ensure_indexes():
                 logging.getLogger(__name__).error("index %s: %s", col, exc)
 
 
-app = FastAPI()
+AUTH = auth.shared()  # the owner's password for remote access (agentos remote on)
+app = FastAPI(**auth.docs_kwargs(AUTH))
 api = APIRouter(prefix="/api")
 P = {"_id": 0}
 
@@ -1119,6 +1120,7 @@ async def connector_result(body: ResultIn):
 
 
 app.include_router(api)
+app.include_router(auth.routes(AUTH))
 from ext import router as ext_router  # noqa: E402
 app.include_router(ext_router)
 from browser import router as browser_router  # noqa: E402
@@ -1140,8 +1142,8 @@ if (DASHBOARD / "index.html").exists():
             return FileResponse(f)
         # every dashboard route is handled by the page itself; never cached, so an update shows up on the next load
         return FileResponse(DASHBOARD / "index.html", headers={"Cache-Control": "no-cache"})
-app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
-                   allow_methods=["*"], allow_headers=["*"])
+auth.protect(app, AUTH, {"allow_credentials": True, "allow_origins": os.environ.get('CORS_ORIGINS', '*').split(','),
+                         "allow_methods": ["*"], "allow_headers": ["*"]})
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 
 
