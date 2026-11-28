@@ -573,6 +573,18 @@ async def get_task(tid: str):
     return t
 
 
+@api.post("/tasks/{tid}/stop")
+async def stop_task(tid: str):
+    """Stops the agent working on this task; the task goes back to the queue (not counted as an error)."""
+    if not await db.tasks.find_one({"id": tid}, {"_id": 0, "id": 1}):
+        raise HTTPException(404, "Task not found")
+    if not await engine.stop_task(tid):
+        raise HTTPException(409, "No agent is working on this task")
+    t = await db.tasks.find_one({"id": tid}, {"_id": 0, "title": 1, "project_id": 1})
+    await activity("stop", f"Owner stopped the agent working on \"{t['title']}\"", None, t["project_id"])
+    return {"ok": True}
+
+
 @api.patch("/tasks/{tid}")
 async def patch_task(tid: str, body: TaskPatch):
     t = await db.tasks.find_one({"id": tid}, P)

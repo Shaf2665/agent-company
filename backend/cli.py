@@ -39,27 +39,51 @@ def _which(vendor):
     return None
 
 
-def _exec(argv, stdin=None, timeout=30, cwd=None):
-    """Runs a command and returns (exit code, stdout, stderr). On timeout the whole process tree is killed:
-    a .cmd shim's node child would otherwise keep the pipes open and block forever."""
+_procs, _stopped = {}, set()  # running CLI processes by key (a task id), and keys the owner stopped
+
+
+def _kill_tree(p):
+    """Ends a process and its children: a .cmd shim's node child would otherwise live on and keep the pipes open."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    else:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def stop(key):
+    """Kills the CLI process running under `key`. True when there was one."""
+    p = _procs.get(key)
+    if not p:
+        return False
+    _stopped.add(key)
+    _kill_tree(p)
+    return True
+
+
+def _exec(argv, stdin=None, timeout=30, cwd=None, key=None):
+    """Runs a command and returns (exit code, stdout, stderr). On timeout the whole process tree is killed.
+    With a key, `stop(key)` can end it early."""
     p = subprocess.Popen(argv, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", cwd=cwd,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), start_new_session=os.name != "nt")
+    if key:
+        _procs[key] = p
     try:
         out, err = p.communicate(stdin, timeout=timeout)
     except subprocess.TimeoutExpired:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True)
-        else:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
+        _kill_tree(p)
         try:
             p.communicate(timeout=5)
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
         raise
+    finally:
+        if key:
+            _procs.pop(key, None)
     return p.returncode, out or "", err or ""
 
 
@@ -242,8 +266,8 @@ def workdir():
     return path
 
 
-def run(vendor, model, prompt, timeout=None):
-    """Runs one prompt through the vendor's CLI. Blocking; never raises for a CLI failure."""
+def run(vendor, model, prompt, timeout=None, key=None):
+    """Runs one prompt through the vendor's CLI. Blocking; never raises for a CLI failure. `stop(key)` ends it early."""
     fail = {"ok": False, "text": "", "tokens": None, "requests": None, "windows": None, "plan": None, "limit_hit": False}
     if vendor not in VENDORS_CLI:
         return {**fail, "error": f"{vendor} cannot run as a local subscription CLI"}
@@ -258,11 +282,17 @@ def run(vendor, model, prompt, timeout=None):
     if stdin is None and exe.lower().endswith((".cmd", ".bat")):  # a prompt must never reach cmd.exe as an argument
         return {**fail, "error": f"{label} is installed as a script wrapper, which cannot take a prompt safely"}
     try:
-        code, out, err = _exec(argv, stdin, timeout, workdir())
+        code, out, err = _exec(argv, stdin, timeout, workdir(), key=key)
     except subprocess.TimeoutExpired:
+        if key in _stopped:
+            _stopped.discard(key)
+            return {**fail, "stopped": True, "error": "Stopped by the owner"}
         return {**fail, "error": f"{label} timed out after {timeout}s"}
     except OSError as e:
         return {**fail, "error": f"Could not start {label}: {e}"}
+    if key in _stopped:
+        _stopped.discard(key)
+        return {**fail, "stopped": True, "error": "Stopped by the owner"}
     try:
         r = parse(vendor, out)
     except Exception:  # an output shape we have never seen must fail this one call, not the caller

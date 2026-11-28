@@ -18,6 +18,7 @@ CONNECTOR_ONLINE_SECS = 90
 
 db = None
 running: set = set()
+jobs: dict = {}  # task id -> the asyncio task running it, so the owner can stop it
 
 
 def init(database):
@@ -89,14 +90,20 @@ async def provider_complete(provider_id, model, system, prompt, images=None):
     return (r.json()["choices"][0]["message"].get("content") or "").strip()
 
 
+class StoppedError(Exception):
+    """The owner stopped the task."""
+
+
 class QuotaError(Exception):
     pass
 
 
 async def agent_complete(agent, system, prompt, images=None):
     if agent.get("runtime") == "cli":  # the vendor's own CLI on this machine, on the owner's subscription (text only, no images)
-        res = await asyncio.to_thread(cli.run, agent["vendor"], agent.get("model"), system + "\n\n" + prompt)
+        res = await asyncio.to_thread(cli.run, agent["vendor"], agent.get("model"), system + "\n\n" + prompt, None, agent.get("_key"))
         if not res["ok"]:
+            if res.get("stopped"):
+                raise StoppedError(res["error"])
             if res["limit_hit"]:
                 await cli_usage_apply(agent["vendor"], res)
                 raise QuotaError(res["error"])
@@ -345,7 +352,9 @@ async def tick():
         running.add(t["id"])
         verb = "reviewing" if mode == "review" else "picked up"
         await activity("assign", f"{agent['name']} {verb} \"{t['title']}\" — {reason}", agent["id"], t["project_id"])
-        asyncio.create_task(execute(t["id"], agent["id"], mode))
+        job = jobs[t["id"]] = asyncio.create_task(execute(t["id"], agent["id"], mode))
+        # stopped before execute's first line ran: nothing inside it can clean up, so do it here
+        job.add_done_callback(lambda j, tid=t["id"], aid=agent["id"], m=mode: j.cancelled() and asyncio.create_task(_stopped_early(tid, aid, m)))
 
 
 async def ceo():
@@ -487,6 +496,7 @@ async def execute(task_id, agent_id, mode):
     task = await db.tasks.find_one({"id": task_id}, {"_id": 0})
     agent = await db.agents.find_one({"id": agent_id}, {"_id": 0})
     project = await db.projects.find_one({"id": task["project_id"]}, {"_id": 0})
+    agent["_key"] = task_id  # lets stop_task end the CLI process
     try:
         prompt = await build_prompt(task, project, mode, agent)
         system = await system_for(agent)
@@ -524,6 +534,8 @@ async def execute(task_id, agent_id, mode):
                 raise RuntimeError("asked to recall twice instead of producing the deliverable")
         await record_usage(agent, est_tokens(system, prompt, out) + 1100 * len(images), agent.get("model"), mode, project["id"])
         await finalize(task_id, agent_id, mode, out)
+    except (asyncio.CancelledError, StoppedError):
+        await requeue_stopped(task_id, mode)
     except QuotaError as e:
         await db.tasks.update_one({"id": task_id}, {"$set": {"status": "review" if mode == "review" else "backlog", "assignee_id": None},
                                                      "$push": {"checkpoints": {"at": iso(), "kind": "handoff", "by": agent["name"], "text": str(e)[:300]}}})
@@ -538,10 +550,42 @@ async def execute(task_id, agent_id, mode):
         await activity("error", f"{agent['name']} hit an error on \"{task['title']}\": {str(e)[:120]}", agent_id, project["id"])
     finally:
         if agent.get("runtime") != "connector":
-            await release(task_id, agent_id)
+            await asyncio.shield(release(task_id, agent_id))  # a stop arriving right now must not leave the slot taken
+
+
+async def requeue_stopped(task_id, mode):
+    await db.tasks.update_one({"id": task_id}, {"$set": {"status": "review" if mode == "review" else "backlog", "assignee_id": None},
+                                                 "$push": {"checkpoints": {"at": iso(), "kind": "stopped", "by": "Owner",
+                                                                           "text": "Stopped by the owner. It went back to the queue."}}})
+
+
+async def _stopped_early(task_id, agent_id, mode):
+    await requeue_stopped(task_id, mode)
+    await release(task_id, agent_id)
+
+
+async def stop_task(task_id):
+    """Stops the agent working on a task: kills its CLI process (or cancels the model call, or the machine's job) and puts the
+    task back in the queue. Not an error: it does not count towards giving up on the task. False when nothing is running it."""
+    if task_id not in running:
+        return False
+    t = await db.tasks.find_one({"id": task_id}, {"_id": 0, "assignee_id": 1, "status": 1})
+    agent = await db.agents.find_one({"id": (t or {}).get("assignee_id")}, {"_id": 0, "id": 1, "runtime": 1}) or {}
+    if agent.get("runtime") == "connector":
+        await db.connector_jobs.update_many({"task_id": task_id, "status": {"$in": ["queued", "running"]}},
+                                            {"$set": {"status": "cancelled", "finished_at": iso()}})
+        await requeue_stopped(task_id, "review" if t["status"] == "in_review" else "work")
+        await release(task_id, agent["id"])
+        return True
+    cli.stop(task_id)
+    job = jobs.get(task_id)
+    if job and not job.done():
+        job.cancel()
+    return True
 
 
 async def release(task_id, agent_id):
+    jobs.pop(task_id, None)
     running.discard(task_id)
     await db.agents.update_one({"id": agent_id, "status": "working"}, {"$set": {"status": "idle", "current_task_id": None}})
 

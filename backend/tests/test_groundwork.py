@@ -1,0 +1,94 @@
+# Phase 1 groundwork for native agents: stopping tasks, retry caps, restart recovery, strict review verdicts,
+# the connector job reaper. Run: MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_groundwork.py -n 0
+import asyncio
+import os
+from datetime import timedelta
+
+import pytest
+
+from test_loop import World, run  # noqa: F401  (World needs MONGO_URL; the module is skipped without it)
+
+pytestmark = pytest.mark.skipif(not os.environ.get("MONGO_URL"), reason="needs MONGO_URL")
+
+
+async def add_task(w, tid, title, role="developer", status="backlog", project="p1", **extra):
+    await w.db.tasks.insert_one({"id": tid, "project_id": project, "title": title, "description": title, "role": role,
+                                 "status": status, "stage_key": "build", "priority": 1, "assignee_id": None,
+                                 "checkpoints": [], "created_at": w.engine.iso(), **extra})
+
+
+async def task(w, tid):
+    return await w.db.tasks.find_one({"id": tid}, {"_id": 0})
+
+
+def kinds(t):
+    return [c["kind"] for c in t.get("checkpoints", [])]
+
+
+# ---------- Task 1: stop a running task ----------
+def test_stop_a_running_task(monkeypatch, tmp_path):
+    async def body(w):
+        started = asyncio.Event()
+
+        async def slow(agent, system, prompt, images=None):
+            started.set()
+            await asyncio.sleep(30)
+            return "never"
+        monkeypatch.setattr(w.engine, "agent_complete", slow)
+        await add_task(w, "t1", "Slow")
+        await w.engine.tick()
+        await asyncio.wait_for(started.wait(), 5)
+        assert "t1" in w.engine.running
+        agent_id = (await task(w, "t1"))["assignee_id"]
+        assert await w.engine.stop_task("t1") is True
+        for _ in range(50):
+            if "t1" not in w.engine.running:
+                break
+            await asyncio.sleep(0.05)
+        t = await task(w, "t1")
+        assert t["status"] == "backlog" and t["assignee_id"] is None
+        assert kinds(t)[-1] == "stopped" and "error" not in kinds(t)
+        assert "t1" not in w.engine.running and "t1" not in w.engine.jobs
+        assert (await w.db.agents.find_one({"id": agent_id}))["status"] == "idle"
+    run(body, monkeypatch, tmp_path)
+
+
+def test_stop_unknown_task_is_false(monkeypatch, tmp_path):
+    async def body(w):
+        await add_task(w, "t1", "Idle")
+        assert await w.engine.stop_task("t1") is False
+        assert await w.engine.stop_task("nope") is False
+    run(body, monkeypatch, tmp_path)
+
+
+def test_stop_a_connector_task(monkeypatch, tmp_path):
+    async def body(w):
+        await w.db.agents.update_one({"id": "dev"}, {"$set": {"runtime": "connector", "connector_id": "c1", "status": "working",
+                                                             "current_task_id": "t1"}})
+        await add_task(w, "t1", "Remote", status="in_progress", assignee_id="dev")
+        await w.db.connector_jobs.insert_one({"id": "j1", "connector_id": "c1", "task_id": "t1", "agent_id": "dev", "mode": "work",
+                                              "status": "running", "created_at": w.engine.iso(), "picked_at": w.engine.iso()})
+        w.engine.running.add("t1")
+        assert await w.engine.stop_task("t1") is True
+        t = await task(w, "t1")
+        assert t["status"] == "backlog" and kinds(t)[-1] == "stopped"
+        assert (await w.db.connector_jobs.find_one({"id": "j1"}))["status"] == "cancelled"
+        assert (await w.db.agents.find_one({"id": "dev"}))["status"] == "idle"
+        assert "t1" not in w.engine.running
+    run(body, monkeypatch, tmp_path)
+
+
+def test_stop_before_the_agent_starts(monkeypatch, tmp_path):
+    # cancelled between the claim and execute's first line: execute never runs, so nothing inside it can clean up
+    async def body(w):
+        await add_task(w, "t1", "Quick")
+        await w.engine.tick()
+        w.engine.jobs["t1"].cancel()  # no await in between: execute has not started
+        for _ in range(50):
+            await asyncio.sleep(0.05)
+            if "t1" not in w.engine.running:
+                break
+        t = await task(w, "t1")
+        assert "t1" not in w.engine.running and t["status"] == "backlog" and kinds(t)[-1] == "stopped"
+        assert await w.db.agents.count_documents({"status": "working"}) == 0
+    run(body, monkeypatch, tmp_path)

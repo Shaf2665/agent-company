@@ -208,3 +208,30 @@ def test_run_not_installed(monkeypatch):
 
 def test_run_unknown_vendor():
     assert cli.run("aider", "default", "hi")["ok"] is False
+
+
+def test_stop_kills_a_running_exec():
+    import threading
+    out = {}
+    th = threading.Thread(target=lambda: out.setdefault("r", cli._exec([sys.executable, "-c", "import time; time.sleep(60)"], None, 120, None, key="t1")))
+    start = time.time()
+    th.start()
+    for _ in range(100):
+        if "t1" in cli._procs:
+            break
+        time.sleep(0.05)
+    assert cli.stop("t1") is True
+    th.join(15)
+    assert not th.is_alive() and time.time() - start < 15
+    assert cli.stop("nope") is False
+
+
+def test_stopped_run_reports_it(monkeypatch):
+    monkeypatch.setattr(cli.shutil, "which", lambda n, path=None: "exe")
+
+    def stopped(argv, stdin=None, timeout=30, cwd=None, key=None):
+        cli._stopped.add(key)
+        return -9, "", ""
+    monkeypatch.setattr(cli, "_exec", stopped)
+    r = cli.run("codex", "default", "hi", key="t9")
+    assert r["ok"] is False and r["stopped"] is True and "Stopped" in r["error"] and "t9" not in cli._stopped
