@@ -104,7 +104,7 @@ The installer installs or downloads all of these except the coding agent.
 - **Python 3.11+** and **Node.js 18+** (Node is only used to build the dashboard during installation and updates)
 - **Git**, to download and update the code
 - **MongoDB**: the installer downloads the official server into `~/.agentos/mongodb` and starts it on port 27017. A MongoDB already running on that port is used instead, and `--docker` runs it in Docker.
-- At least one **coding agent installed and signed in** on the machine that runs the backend: Claude Code (`claude`), Codex (`codex`), GitHub Copilot CLI (`copilot`), Google Antigravity (`agy`) or Cursor (`cursor-agent`). Your CEO runs on it.
+- At least one **coding agent installed and signed in** on the machine that runs the backend: Claude Code (`claude`), Codex (`codex`), GitHub Copilot CLI (`copilot`), Google Antigravity (`agy`) or Cursor (`cursor-agent`). Your CEO runs on it. On Linux, install Antigravity with `curl -fsSL https://antigravity.google/cli/install.sh | bash` and run `agy` once to sign in (over SSH it prints a sign-in link). Gemini CLI no longer works with personal Google plans (Google moved Google AI Pro and Ultra to Antigravity in June 2026), so use Antigravity for your Google subscription.
 - Optional: the **built-in Emergent models**: add `EMERGENT_LLM_KEY` to `backend/.env` and run `agentos install --with-emergent`
 - Optional: a **GitHub token** for pull requests and merging
 
@@ -172,7 +172,7 @@ Agents on a subscription CLI answer with text and never change files on your dis
 [`guide.md`](./guide.md) walks through every screen and includes a ten-minute test.
 
 ## 5. Agents on another machine (optional)
-1. On that machine, install the CLIs you use and sign in once: `claude`, `codex`, `copilot`, `cursor-agent`, `agy` or `gemini`, `opencode`, `aider`, `hermes`, `openclaw`.
+1. On that machine, install the CLIs you use and sign in once: `claude`, `codex`, `copilot`, `cursor-agent`, `agy`, `opencode`, `aider`, `hermes`, `openclaw`.
 2. In **Connectors**, create a connector, download `agentos_connector.py` and run the command shown:
    ```bash
    python3 agentos_connector.py --server https://YOUR-AGENTOS-URL --token aos_xxx --workdir ~/code/my-repo

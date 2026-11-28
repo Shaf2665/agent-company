@@ -17,7 +17,7 @@ VENDORS = {
     "cursor": {"label": "Cursor", "cli": "cursor-agent", "color": "#3B82F6", "models": ALL_MODELS,
                "plans": {"Free": [50000, 24], "Pro": [400000, 24]},
                "strengths": ["frontend", "implementation"]},
-    "antigravity": {"label": "Google Antigravity", "cli": "gemini", "color": "#F59E0B", "models": ALL_MODELS,
+    "antigravity": {"label": "Google Antigravity", "cli": "agy", "color": "#F59E0B", "models": ALL_MODELS,
                     "plans": {"Free": [60000, 24], "Pro": [500000, 24]},
                     "strengths": ["devops", "testing", "docs"]},
     # Copilot bills premium requests per month, not tokens: plans are [requests, hours].
@@ -77,7 +77,7 @@ CLI_DEFAULT_MODELS = {
     "claude_code": ["default", "opus", "sonnet", "haiku"],
     "codex": ["default", "gpt-5.5", "gpt-5.4"],
     "cursor": ["default", "auto"],
-    "antigravity": ["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+    "antigravity": ["default"],  # the live list comes from `agy models`; Gemini model names change too often to hard-code
     "copilot": ["default", "auto"],
     "hermes": ["default"],
     "openclaw": ["default"],

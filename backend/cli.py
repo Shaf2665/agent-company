@@ -31,8 +31,9 @@ def _iso(epoch):
 
 
 def _which(vendor):
+    local = os.path.expanduser("~/.local/bin")  # Linux installers (agy, Claude Code) put themselves here; a service's PATH may lack it
     for name in EXES.get(vendor, []):
-        exe = shutil.which(name)
+        exe = shutil.which(name) or shutil.which(name, path=local)
         if exe:
             return exe
     return None
@@ -88,7 +89,7 @@ def _models(vendor, exe):
                     if not m:
                         break
                     found.append(m.group(1))
-        elif vendor == "antigravity" and os.path.basename(exe).lower().startswith("agy"):
+        elif vendor == "antigravity":
             found = [line.split("\t")[0].strip() for line in _capture([exe, "models"]).splitlines() if "\t" in line]
         elif vendor == "cursor":
             found = [line.split(" - ")[0].strip() for line in _capture([exe, "models"]).splitlines() if " - " in line]

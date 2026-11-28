@@ -27,10 +27,12 @@ Only **one coding agent, installed and signed in**: your CEO thinks with it. The
 | Claude Code | `claude --version` | run `claude` once |
 | Codex | `codex --version` | run `codex` once |
 | GitHub Copilot CLI | `copilot --version` | `copilot login` |
-| Google Antigravity | `agy --version` | run `agy` once |
+| Google Antigravity | `agy --version` | run `agy` once (over SSH it prints a sign-in link) |
 | Cursor | `cursor-agent --version` | `cursor-agent login` |
 
 On Windows, Cursor's CLI does not start while **Smart App Control** is on.
+
+**Google's agent on Linux** (for example a VPS) is the Antigravity CLI: `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then run `agy` once to sign in with your Google account. Gemini CLI no longer accepts personal Google plans such as Google AI Pro, so AgentOS does not offer it.
 
 Supported systems: Windows 10 and 11, and Linux with apt, dnf or pacman. Tested on Windows 11, Ubuntu 24.04 and Rocky Linux 9. On Arch and other systems without an official MongoDB build, start MongoDB yourself or use Docker (see Troubleshooting).
 
@@ -164,7 +166,7 @@ curl -fsSL https://raw.githubusercontent.com/Shaf2665/agent-company/main/scripts
 
 **Good to know:**
 - On a **Windows** server, AgentOS starts when someone logs in. Turn on automatic sign-in if it must come back after a reboot by itself.
-- The coding agents must be installed and signed in **on the server**: sign in to them over SSH, the same way as on your own computer.
+- The coding agents must be installed and signed in **on the server**: sign in to them over SSH, the same way as on your own computer. For your Google plan that is Antigravity (`curl -fsSL https://antigravity.google/cli/install.sh | bash`, then `agy`).
 - **Connector machines** reach the server at its new address. With Tailscale they must join the same tailnet.
 - In the **Agent Browser**, a page can either run its scripts or be inspected, one at a time. This is so a page you open can never act with your sign-in.
 
