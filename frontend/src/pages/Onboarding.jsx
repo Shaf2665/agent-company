@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Sparkles, ArrowRight, ArrowLeft, Rocket, Bot, Crown, RefreshCw, CheckCircle2, AlertTriangle, Terminal } from "lucide-react";
 import { toast } from "sonner";
 import { api, fmt } from "../lib/api";
+import AgentAccounts from "../components/AgentAccounts";
 import { useStore } from "../lib/store";
 import { Button } from "../components/ui/button";
 import { Input } from "../components/ui/input";
@@ -117,9 +118,10 @@ export default function Onboarding() {
                   ))}
                 </div>
               )}
+              {clis && installed.length > 0 && <div className="mt-4"><AgentAccounts /></div>}
               {clis && !installed.length && (
                 <div className="mt-4" data-testid="onboard-no-cli">
-                  <Empty icon={Terminal} title="No coding agent found" text="Install one of the agents above, sign in to it once in your terminal, then press Re-check. Your CEO needs one to think with." />
+                  <Empty icon={Terminal} title="No coding agent found" text="Install one of the agents above, then press Re-check. Your CEO needs one to think with." />
                 </div>
               )}
               {cli?.installed && (
@@ -143,7 +145,7 @@ export default function Onboarding() {
                 <div className="mt-5 text-sm text-rose-200 bg-rose-500/10 border border-rose-500/20 rounded-xl px-4 py-3" data-testid="onboard-test-error">
                   <div className="flex items-center gap-2 font-medium"><AlertTriangle className="h-4 w-4" />{cli?.label} did not answer</div>
                   <pre className="mt-2 text-xs text-rose-200/80 whitespace-pre-wrap break-words font-mono">{test.error}</pre>
-                  <p className="mt-2 text-xs text-rose-200/70">Check that it is signed in (run it once in your terminal) and that the model exists on your plan, then try again.</p>
+                  <p className="mt-2 text-xs text-rose-200/70">Check that it is signed in (Sign in, above) and that the model exists on your plan, then try again.</p>
                 </div>
               )}
               {test.state === "ok" && (

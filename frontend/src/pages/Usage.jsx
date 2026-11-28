@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { api, countdown, fmt, timeAgo, usePoll } from "../lib/api";
 import { useStore } from "../lib/store";
 import { AgentAvatar, Card, LimitBars, PageHeader, QuotaBar, StatusDot } from "../components/common";
+import AgentAccounts from "../components/AgentAccounts";
 
 const tip = { contentStyle: { background: "#141925", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 8, fontSize: 12 } };
 
@@ -52,6 +53,10 @@ export default function Usage() {
   return (
     <div>
       <PageHeader title="Usage & Quotas" sub="How much of each subscription your agents have used. When an agent hits its limit it cools down automatically and its work moves to a teammate — then it comes back when the limit resets." />
+      <div className="mb-8">
+        <div className="text-[10px] font-mono uppercase tracking-widest text-slate-500 mb-3">Agent accounts</div>
+        <AgentAccounts onChange={reload} />
+      </div>
       {u.subscriptions?.length > 0 && (
         <div className="mb-8" data-testid="usage-subscriptions">
           <div className="text-[10px] font-mono uppercase tracking-widest text-slate-500 mb-3">Subscriptions on this machine</div>

@@ -97,6 +97,10 @@ class Session:
         full_env = {**os.environ, **env}
         if os.name == "nt":
             from winpty import PtyProcess
+            # A backend started in its own process group (agentos start, services) ignores Ctrl+C, and children inherit
+            # that: the owner could not cancel a sign-in. Clear it so the CLI gets Ctrl+C from its terminal.
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
             self.proc = PtyProcess.spawn(argv, cwd=cli.workdir(), env=full_env, dimensions=(rows, cols))
             self._decode = None  # pywinpty returns str
         else:
@@ -301,6 +305,10 @@ def router():
                         continue
                     if isinstance(m, dict) and m.get("type") == "resize":
                         s.resize(m.get("cols"), m.get("rows"))
+                    elif isinstance(m, dict) and m.get("type") == "close":  # the owner closed the dialog
+                        await asyncio.to_thread(s.kill)
+                        _finish(s)
+                        return
 
         tasks = [asyncio.create_task(send()), asyncio.create_task(receive())]
         try:

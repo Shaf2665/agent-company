@@ -292,3 +292,23 @@ def test_cli_auth_lists_installed(tmp_path, monkeypatch):
     c = client(tmp_path, monkeypatch)
     monkeypatch.setattr(signin, "statuses", lambda: {"codex": "signed_in"})
     assert c.get("/api/cli/auth").json() == [{"vendor": "codex", "label": "OpenAI Codex", "status": "signed_in"}]
+
+
+def test_close_message_ends_session(tmp_path, monkeypatch):
+    # closing the dialog on purpose ends the CLI; a dropped phone socket does not (see the grace test)
+    c = client(tmp_path, monkeypatch)
+    with c.websocket_connect("/api/cli/signin/codex", headers=LOCAL) as w:
+        read_until(w, lambda o, t: "ready" in o)
+        s = signin.CURRENT
+        w.send_text(json.dumps({"type": "close"}))
+        assert wait_for(lambda: signin.CURRENT is None and not alive(s.proc.pid), 10)
+
+
+def test_ctrl_c_reaches_program():
+    # On Windows a backend started in its own process group passes "ignore Ctrl+C" on to every child,
+    # so without a fix the owner could never cancel a sign-in
+    s = signin.Session("codex", [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"], {})
+    assert wait_for(lambda: "ready" in text(s))
+    s.write(b"\x03")
+    assert wait_for(lambda: s.exit_code is not None, 10), text(s)
+    assert "KeyboardInterrupt" in text(s)
