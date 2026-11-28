@@ -17,6 +17,28 @@ def fx(name):
     return (FIX / f"{name}.txt").read_text(encoding="utf-8")
 
 
+def test_which_finds_user_local_bin(tmp_path, monkeypatch):
+    # agy's Linux installer puts it in ~/.local/bin, which a background service may not have on its PATH
+    local = tmp_path / ".local" / "bin"
+    local.mkdir(parents=True)
+    exe = local / ("agy.exe" if sys.platform == "win32" else "agy")
+    exe.write_text("")
+    exe.chmod(0o755)
+    real = shutil.which
+    monkeypatch.setattr(cli.shutil, "which", lambda name, path=None: None if path is None else real(name, path=path))
+    monkeypatch.setattr(cli.os.path, "expanduser", lambda p: p.replace("~", str(tmp_path)))
+    assert Path(cli._which("antigravity")).resolve() == exe.resolve()
+    assert cli._which("codex") is None
+
+
+def test_antigravity_is_agy_only():
+    import catalog
+    import connector_agent
+    assert catalog.VENDORS["antigravity"]["cli"] == "agy"
+    assert cli.EXES["antigravity"] == ["agy"] and connector_agent.CLIS["antigravity"] == ["agy"]
+    assert connector_agent.command("antigravity", "/home/u/.local/bin/agy", "default", "hi") == ["/home/u/.local/bin/agy", "-p=hi"]
+
+
 def test_parse_claude_code():
     r = cli.parse("claude_code", fx("claude_code"))
     assert r["text"] == "OK" and r["tokens"] == 44054 and r["error"] is None and r["limit_hit"] is False
@@ -179,7 +201,7 @@ def test_detect_never_publishes_a_partial_list(monkeypatch):
 
 
 def test_run_not_installed(monkeypatch):
-    monkeypatch.setattr(cli.shutil, "which", lambda n: None)
+    monkeypatch.setattr(cli.shutil, "which", lambda n, path=None: None)
     r = cli.run("copilot", "default", "hi")
     assert r["ok"] is False and "not installed" in r["error"]
 

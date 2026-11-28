@@ -84,6 +84,12 @@ Upgrade 2: native Hermes Agent, OpenClaw and other agents; agent collaboration; 
     - Windows `remote on/off` in proxy mode.
     - A clean Ubuntu 24.04 container: unattended install with `--remote <ip>`, Caddy download/checksum/start, Caddy routing for the sslip name, 401/200 by cookie, stop, remote off.
   - Not verified: a real certificate being issued (no machine with a public IP was available), Tailscale mode, the reboot with linger, a non-root sudo user.
+- DONE 2026-11-28: Antigravity on Linux (design: docs/superpowers/specs/2026-11-28-antigravity-linux-design.md)
+  - Gemini CLI was planned as a provider for Linux. It was dropped: since 2026-06-18 Google refuses Gemini CLI for personal plans (Code Assist for individuals, Google AI Pro/Ultra), and a test with the owner's Google AI Pro account got "This client is no longer supported".
+  - Antigravity's own CLI (`agy`) runs on Linux, so it is the Google provider everywhere. Install with `curl -fsSL https://antigravity.google/cli/install.sh | bash` (into ~/.local/bin, SHA-512 checked).
+  - cli._which also looks in ~/.local/bin (a systemd service's PATH may lack it). The catalog names `agy`. The connector no longer treats `gemini` as Antigravity. Fallback models are `default` only (the live list comes from `agy models`).
+  - The installer hint on Linux is the install command. README and guide explain signing in over SSH.
+  - Verified: 107 unit tests, real detection (28 live models), and a real read-only Antigravity run on Windows. Not verified: `agy` in a Linux container (running the install script was not allowed in this session).
 - P1: multi-user accounts (the single-owner login exists since 2026-11-28)
 - P1: let `cli` agents work in a real project folder with file edits behind owner approval (today they answer with text only)
 - P2: Hermes, OpenClaw, OpenCode, Aider as local `cli` runtimes once each has a verified read-only mode

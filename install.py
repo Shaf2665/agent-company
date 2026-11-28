@@ -49,7 +49,7 @@ PIP_INDEX = "https://d33sy5i8bnduwe.cloudfront.net/simple/"  # hosts the optiona
 MONGO_FEED = "https://downloads.mongodb.org/current.json"
 MONGO_SERIES = ("8.0", "7.0")  # long-term-support lines tried first; the newest release is the fallback
 AGENTS = {"Claude Code": ("claude", "npm install -g @anthropic-ai/claude-code"), "Codex": ("codex", "npm install -g @openai/codex"),
-          "GitHub Copilot CLI": ("copilot", "npm install -g @github/copilot"), "Google Antigravity": ("agy", "see antigravity.google"),
+          "GitHub Copilot CLI": ("copilot", "npm install -g @github/copilot"), "Google Antigravity": ("agy", "see antigravity.google" if WIN else "curl -fsSL https://antigravity.google/cli/install.sh | bash"),
           "Cursor": ("cursor-agent", "see cursor.com/cli")}
 BACKEND_ENV = f'MONGO_URL="mongodb://localhost:{MONGO_PORT}"\nDB_NAME="agentos"\nCORS_ORIGINS="*"\n'
 YES = False  # --yes: accept every default without asking
