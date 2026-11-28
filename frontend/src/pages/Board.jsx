@@ -10,7 +10,7 @@ const COLS = [
   { key: "todo", label: "To do", statuses: ["backlog", "assigned"], dot: "bg-slate-400" },
   { key: "doing", label: "In progress", statuses: ["in_progress"], dot: "bg-sky-400" },
   { key: "review", label: "Peer review", statuses: ["review", "in_review"], dot: "bg-amber-400" },
-  { key: "blocked", label: "Needs you", statuses: ["blocked"], dot: "bg-rose-400" },
+  { key: "blocked", label: "Needs you", statuses: ["blocked", "failed"], dot: "bg-rose-400" },
   { key: "done", label: "Done", statuses: ["done"], dot: "bg-emerald-400" },
 ];
 

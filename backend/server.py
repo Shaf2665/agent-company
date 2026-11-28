@@ -604,8 +604,9 @@ async def patch_task(tid: str, body: TaskPatch):
             upd["assignee_id"] = None
     if body.priority is not None:
         upd["priority"] = body.priority
-    if body.note:
-        push = {"checkpoints": {"at": iso(), "kind": "owner", "by": "Owner", "text": body.note}}
+    if body.note or body.status or body.assignee_id:  # an owner move also restarts the error count (engine.errors_since_owner)
+        push = {"checkpoints": {"at": iso(), "kind": "owner", "by": "Owner",
+                                "text": body.note or f"Owner moved it to {upd.get('status', 'another agent')}."}}
     op = {"$set": upd}
     if push:
         op["$push"] = push
@@ -1083,6 +1084,8 @@ async def connector_upload(token: str = Form(...), job_id: str = Form(...), path
     job = await db.connector_jobs.find_one({"id": job_id, "connector_id": c["id"]}, P)
     if not job or not job.get("project_id"):
         raise HTTPException(404, "Job not found")
+    if not await engine.connector_job_live(job):  # stopped or given up on: its files must not land in the drive either
+        return {"ok": True, "ignored": True}
     data = await file.read()
     if len(data) > 10 * 1024 * 1024:
         raise HTTPException(413, "File too large to sync")
@@ -1130,7 +1133,7 @@ async def connector_result(body: ResultIn):
         await engine.finalize(job["task_id"], agent["id"], job["mode"], body.output)
     else:
         failing = await db.tasks.find_one({"id": job["task_id"]}, {"_id": 0, "requirement_id": 1, "checkpoints": 1}) or {}
-        errors = sum(c["kind"] == "error" for c in failing.get("checkpoints", [])) + 1
+        errors = engine.errors_since_owner(failing.get("checkpoints")) + 1
         gave_up = errors >= 3  # same rule as for agents the backend runs itself
         await db.tasks.update_one({"id": job["task_id"]}, {"$set": {"status": "failed" if gave_up else "review" if job["mode"] == "review" else "backlog", "assignee_id": None},
                                                            "$push": {"checkpoints": {"at": iso(), "kind": "error", "by": agent["name"], "text": body.output[:500]}}})

@@ -111,7 +111,7 @@ export function Empty({ icon: Icon, title, text, children }) {
 const TASK_STATUS = {
   backlog: "text-slate-400 bg-white/5", assigned: "text-violet-300 bg-violet-500/10",
   in_progress: "text-sky-300 bg-sky-500/10", review: "text-amber-300 bg-amber-500/10",
-  in_review: "text-amber-300 bg-amber-500/10", blocked: "text-rose-300 bg-rose-500/10", done: "text-emerald-300 bg-emerald-500/10",
+  in_review: "text-amber-300 bg-amber-500/10", blocked: "text-rose-300 bg-rose-500/10", failed: "text-rose-400 bg-rose-500/15", done: "text-emerald-300 bg-emerald-500/10",
 };
 
 export function TaskStatus({ status }) {

@@ -10,7 +10,6 @@ import re
 import shutil
 import signal
 import subprocess
-import tempfile
 from datetime import datetime, timezone
 
 from catalog import VENDORS, CLI_DEFAULT_MODELS
@@ -269,7 +268,7 @@ def workdir():
     return path
 
 
-def run(vendor, model, prompt, timeout=None, key=None):
+def run(vendor, model, prompt, timeout=None, key=None, folder=None):
     """Runs one prompt through the vendor's CLI. Blocking; never raises for a CLI failure. `stop(key)` ends it early."""
     fail = {"ok": False, "text": "", "tokens": None, "requests": None, "windows": None, "plan": None, "limit_hit": False}
     if vendor not in VENDORS_CLI:
@@ -284,11 +283,13 @@ def run(vendor, model, prompt, timeout=None, key=None):
     argv, stdin = build(vendor, exe, model, prompt)
     if stdin is None and exe.lower().endswith((".cmd", ".bat")):  # a prompt must never reach cmd.exe as an argument
         return {**fail, "error": f"{label} is installed as a script wrapper, which cannot take a prompt safely"}
-    runs = os.path.join(workdir(), "runs")
-    os.makedirs(runs, exist_ok=True)
+    cwd = workdir()
+    if folder:  # a task run: the agent's own folder, emptied first (one per agent keeps the CLIs' per-folder state bounded)
+        cwd = os.path.join(cwd, "runs", re.sub(r"[^A-Za-z0-9_-]", "_", folder)[:64])
+        shutil.rmtree(cwd, ignore_errors=True)
+        os.makedirs(cwd, exist_ok=True)
     try:
-        with tempfile.TemporaryDirectory(dir=runs, ignore_cleanup_errors=True) as cwd:  # runs never share a folder
-            code, out, err = _exec(argv, stdin, timeout, cwd, key=key)
+        code, out, err = _exec(argv, stdin, timeout, cwd, key=key)
     except subprocess.TimeoutExpired:
         if key in _stopped:
             _stopped.discard(key)

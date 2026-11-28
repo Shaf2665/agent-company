@@ -15,3 +15,15 @@ import engine
 ])
 def test_verdict(out, want):
     assert engine.verdict(out) == want
+
+
+@pytest.mark.parametrize("out,want", [
+    ("**VERDICT:** APPROVE\n- fine", "approve"),
+    ("VERDICT: **CHANGES**", "changes"),
+    ("**VERDICT: APPROVE**", "approve"),
+    ("## Verdict: changes", "changes"),
+    ("I cannot give VERDICT: APPROVE yet, the tests fail.\nVERDICT: CHANGES", "changes"),
+    ("I cannot give VERDICT: APPROVE yet.", None),
+])
+def test_verdict_in_markdown_and_only_at_a_line_start(out, want):
+    assert engine.verdict(out) == want

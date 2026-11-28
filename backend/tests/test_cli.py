@@ -243,18 +243,20 @@ def test_stopped_run_reports_it(monkeypatch):
     assert r["ok"] is False and r["stopped"] is True and "Stopped" in r["error"] and "t9" not in cli._stopped
 
 
-def test_each_run_gets_its_own_folder(monkeypatch, tmp_path):
+def test_task_runs_reuse_one_emptied_folder_per_agent(monkeypatch, tmp_path):
     seen = []
     monkeypatch.setenv("AGENTOS_WORKDIR", str(tmp_path))
     monkeypatch.setattr(cli.shutil, "which", lambda n, path=None: "exe")
 
     def record(argv, stdin=None, timeout=30, cwd=None, key=None):
         seen.append(cwd)
-        assert os.path.isdir(cwd)
+        if Path(cwd).parent.name == "runs":
+            assert os.listdir(cwd) == []  # emptied before each run
+            Path(cwd, "leftover.txt").write_text("x")
         return 0, "", ""
     monkeypatch.setattr(cli, "_exec", record)
-    cli.run("codex", "default", "hi")
-    cli.run("codex", "default", "hi")
-    assert len(set(seen)) == 2
-    for d in seen:
-        assert Path(d).parent == tmp_path / "runs" and not os.path.exists(d)
+    cli.run("codex", "default", "hi", folder="agent1")
+    cli.run("codex", "default", "hi", folder="agent1")
+    assert seen == [str(tmp_path / "runs" / "agent1")] * 2
+    cli.run("codex", "default", "hi")  # chat and planning: the shared work folder, as before
+    assert seen[-1] == str(tmp_path)

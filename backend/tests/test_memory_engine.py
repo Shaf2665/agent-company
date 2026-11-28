@@ -41,6 +41,7 @@ async def setup(monkeypatch, tmp_path):
 async def make_task(db, engine, title="Choose the payment gateway", role="pm"):
     t = await engine.create_task("p1", "requirements", title, "Decide which payment gateway the booking app should use.", role)
     await db.tasks.update_one({"id": t["id"]}, {"$set": {"status": "in_progress", "assignee_id": "ceo"}})
+    await db.agents.update_one({"id": "ceo"}, {"$set": {"current_task_id": t["id"]}})  # claimed, as tick does
     return t["id"]
 
 
