@@ -153,6 +153,122 @@ def shared():
     return _shared
 
 
+LOGIN_ROUTES = ("/api/auth/login", "/api/auth/status", "/api/auth/logout")
+
+
+def _header(scope, name):
+    for key, value in scope.get("headers") or []:
+        if key == name:
+            return value.decode("latin-1")
+    return ""
+
+
+def _cookie(scope, name):
+    for part in _header(scope, b"cookie").split(";"):
+        key, _, value = part.strip().partition("=")
+        if key == name:
+            return value
+    return ""
+
+
+def allowed(a, scope):
+    """None when the request may pass, else the reason it is refused. Only /api is protected: the dashboard files hold no data."""
+    path = scope.get("path", "")
+    if not path.startswith("/api/") or not a.required() or path == "/api/":
+        return None
+    if a.locked():
+        return None if path == "/api/auth/status" else "AgentOS has no usable password. Run: agentos password"
+    if path in LOGIN_ROUTES:
+        return None
+    if path.startswith("/api/connector/") and path != "/api/connector/script":
+        return None  # connector machines prove themselves with their own token on every call
+    if scope.get("method") == "GET" and path.startswith("/api/browser/project/") and \
+            hmac.compare_digest(_header(scope, INTERNAL_HEADER.encode()), INTERNAL_TOKEN):
+        return None  # the review screenshots, made by this backend
+    if a.valid_cookie(_cookie(scope, Auth.COOKIE)):
+        return None
+    return "Sign in required"
+
+
+class AuthMiddleware:
+    """Refuses /api requests without the owner's session while a password is set. No exception for 127.0.0.1:
+    Caddy and Tailscale connect from there."""
+
+    def __init__(self, app, auth):
+        self.app, self.auth = app, auth
+
+    async def __call__(self, scope, receive, send):
+        reason = allowed(self.auth, scope) if scope["type"] in ("http", "websocket") else None
+        if reason is None:
+            return await self.app(scope, receive, send)
+        if scope["type"] == "websocket":
+            return await send({"type": "websocket.close", "code": 4401})
+        body = json.dumps({"detail": reason}).encode()
+        await send({"type": "http.response.start", "status": 401,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+
+class CorsUnlessPassword:
+    """Cross-site requests are allowed as before on a local install; while a password is set the dashboard is same-origin only."""
+
+    def __init__(self, app, auth, cors_kwargs):
+        from starlette.middleware.cors import CORSMiddleware
+        self.app, self.auth, self.cors = app, auth, CORSMiddleware(app, **cors_kwargs)
+
+    async def __call__(self, scope, receive, send):
+        target = self.cors if scope["type"] == "http" and not self.auth.required() else self.app
+        await target(scope, receive, send)
+
+
+def protect(app, a, cors_kwargs):
+    app.add_middleware(AuthMiddleware, auth=a)
+    app.add_middleware(CorsUnlessPassword, auth=a, cors_kwargs=cors_kwargs)  # added last, so it runs first
+
+
+def docs_kwargs(a):
+    """FastAPI's /docs and /openapi.json describe every route: off while a password is set (decided at startup)."""
+    return {"docs_url": None, "redoc_url": None, "openapi_url": None} if a.required() else {}
+
+
+def routes(a):
+    from fastapi import APIRouter, Request
+    from fastapi.responses import JSONResponse
+
+    r = APIRouter(prefix="/api/auth")
+    cookie_opts = {"httponly": True, "secure": True, "samesite": "strict", "path": "/"}
+
+    @r.post("/login")
+    async def login(request: Request):
+        try:
+            pw = str((await request.json()).get("password") or "")
+        except (ValueError, AttributeError):
+            pw = ""
+        if not a.required():
+            return JSONResponse({"detail": "No password is set"}, status_code=400)
+        ok, wait = a.check_password(pw, client_ip(request.scope))
+        if ok:
+            res = JSONResponse({"ok": True})
+            res.set_cookie(Auth.COOKIE, a.make_cookie(), max_age=Auth.MAX_AGE, **cookie_opts)
+            return res
+        if wait:
+            return JSONResponse({"detail": "Too many attempts", "retry_after": wait}, status_code=429, headers={"Retry-After": str(wait)})
+        return JSONResponse({"detail": "Wrong password"}, status_code=401)
+
+    @r.post("/logout")
+    async def logout():
+        res = JSONResponse({"ok": True})
+        res.delete_cookie(Auth.COOKIE, **cookie_opts)
+        return res
+
+    @r.get("/status")
+    async def status(request: Request):
+        required = a.required()
+        return {"required": required, "signed_in": required and a.valid_cookie(request.cookies.get(Auth.COOKIE))}
+
+    return r
+
+
 def client_ip(scope):
     """The caller's address. Behind Caddy or Tailscale (which connect from this machine) it is the forwarded one."""
     peer = (scope.get("client") or ("", 0))[0]

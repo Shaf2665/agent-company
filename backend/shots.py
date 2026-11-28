@@ -7,6 +7,8 @@ import logging
 import ipaddress
 from urllib.parse import urlparse
 
+import auth
+
 log = logging.getLogger("agentos.shots")
 DEVICES = {"desktop": (1280, 800, False), "mobile": (390, 844, True)}
 INTERNAL = "http://127.0.0.1:8001/api/browser/project/"
@@ -72,7 +74,9 @@ async def screenshot(url, device="desktop", full_page=False):
     try:
         async def guard(route):
             u = route.request.url
-            if u.startswith(INTERNAL) or not _private_host(urlparse(u).hostname):
+            if u.startswith(INTERNAL):  # only AgentOS's own address gets the key: never sent to other hosts
+                await route.continue_(headers={**route.request.headers, auth.INTERNAL_HEADER: auth.INTERNAL_TOKEN})
+            elif not _private_host(urlparse(u).hostname):
                 await route.continue_()
             else:
                 await route.abort()
