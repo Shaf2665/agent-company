@@ -170,3 +170,38 @@ def test_owner_decides_a_review_without_verdict(monkeypatch, tmp_path):
         assert t2["status"] == "assigned" and t2["assignee_id"] == "dev" and t2["review_rounds"] == 1
         assert "fix the header" in t2["checkpoints"][-1]["text"]
     run(body, monkeypatch, tmp_path)
+
+
+# ---------- Task 5: connector job reaper and late results ----------
+def test_reaper_frees_a_dead_connector_job(monkeypatch, tmp_path):
+    async def body(w):
+        old = w.engine.iso(w.engine.now() - timedelta(hours=2))
+        await w.db.agents.update_one({"id": "zed"}, {"$set": {"runtime": "connector", "connector_id": "c1", "status": "working", "current_task_id": "t1"}})
+        await add_task(w, "t1", "Remote", status="in_progress", assignee_id="zed")
+        await add_task(w, "t2", "Fresh", status="in_progress", assignee_id="dev")
+        await w.db.connector_jobs.insert_many([
+            {"id": "j1", "connector_id": "c1", "task_id": "t1", "agent_id": "zed", "mode": "work", "status": "running", "created_at": old, "picked_at": old},
+            {"id": "j2", "connector_id": "c1", "task_id": "t2", "agent_id": "dev", "mode": "work", "status": "running",
+             "created_at": w.engine.iso(), "picked_at": w.engine.iso()}])
+        w.engine.running.update({"t1", "t2"})
+        await w.engine.reap_connector_jobs()
+        assert (await w.db.connector_jobs.find_one({"id": "j1"}))["status"] == "expired"
+        assert (await w.db.connector_jobs.find_one({"id": "j2"}))["status"] == "running"
+        t1 = await task(w, "t1")
+        assert t1["status"] == "backlog" and kinds(t1)[-1] == "error" and "no result" in t1["checkpoints"][-1]["text"]
+        assert (await w.db.agents.find_one({"id": "zed"}))["status"] == "idle"
+        assert "t1" not in w.engine.running and "t2" in w.engine.running
+    run(body, monkeypatch, tmp_path)
+
+
+def test_late_result_is_ignored(monkeypatch, tmp_path):
+    async def body(w):
+        live = {"status": "running", "task_id": "t1", "agent_id": "zed"}
+        await add_task(w, "t1", "Remote", status="in_progress", assignee_id="zed")
+        assert await w.engine.connector_job_live(live) is True
+        for status in ("expired", "cancelled", "done"):
+            assert await w.engine.connector_job_live({**live, "status": status}) is False
+        assert await w.engine.connector_job_live({**live, "agent_id": "dev"}) is False
+        await w.db.tasks.update_one({"id": "t1"}, {"$set": {"status": "backlog"}})
+        assert await w.engine.connector_job_live(live) is False
+    run(body, monkeypatch, tmp_path)

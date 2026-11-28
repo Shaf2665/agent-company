@@ -1112,6 +1112,9 @@ async def connector_result(body: ResultIn):
     job = await db.connector_jobs.find_one({"id": body.job_id, "connector_id": c["id"]}, P)
     if not job:
         raise HTTPException(404, "Job not found")
+    if not await engine.connector_job_live(job):  # stopped by the owner or given up on: a late result changes nothing
+        await db.connector_jobs.update_one({"id": job["id"]}, {"$set": {"late_output": body.output[:20000], "late_at": iso()}})
+        return {"ok": True, "ignored": True}
     await db.connector_jobs.update_one({"id": job["id"]}, {"$set": {"status": "done" if body.ok else "failed", "output": body.output[:20000], "finished_at": iso()}})
     agent = await db.agents.find_one({"id": job["agent_id"]}, P)
     engine.running.discard(job["task_id"])

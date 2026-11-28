@@ -15,6 +15,7 @@ import memory
 log = logging.getLogger("agentos.engine")
 MAX_PARALLEL = 3
 CONNECTOR_ONLINE_SECS = 90
+CONNECTOR_JOB_SECS = int(os.environ.get("AGENTOS_CONNECTOR_TIMEOUT") or 1800) + 300  # a job with no result after this is given up
 
 db = None
 running: set = set()
@@ -298,6 +299,7 @@ async def tick():
     await restore_quotas()
     import loop as req_loop  # imported here: loop.py imports this module
     import graph
+    await reap_connector_jobs()
     await req_loop.tick()
     await graph.tick(db)  # rebuilds the map of projects whose files changed; never calls a model
     if len(running) >= MAX_PARALLEL:
@@ -590,6 +592,36 @@ async def stop_task(task_id):
     if job and not job.done():
         job.cancel()
     return True
+
+
+async def connector_job_live(job):
+    """True while a connector's result may still change the task: the job is still open and the task still waits on that agent."""
+    if job.get("status") not in ("queued", "running"):
+        return False
+    t = await db.tasks.find_one({"id": job["task_id"]}, {"_id": 0, "status": 1, "assignee_id": 1})
+    return bool(t) and t["status"] in ("in_progress", "in_review") and t.get("assignee_id") == job["agent_id"]
+
+
+async def reap_connector_jobs():
+    """A machine that went offline mid-job never reports back: free its task, agent and slot instead of holding them for ever."""
+    limit = iso(now() - timedelta(seconds=CONNECTOR_JOB_SECS))
+    stale = await db.connector_jobs.find({"$or": [{"status": "running", "picked_at": {"$lt": limit}},
+                                                  {"status": "queued", "created_at": {"$lt": limit}}]}, {"_id": 0}).to_list(100)
+    for job in stale:
+        claimed = await db.connector_jobs.update_one({"id": job["id"], "status": job["status"]}, {"$set": {"status": "expired", "finished_at": iso()}})
+        if not claimed.modified_count:
+            continue
+        t = await db.tasks.find_one({"id": job["task_id"]}, {"_id": 0, "status": 1, "assignee_id": 1, "checkpoints": 1, "title": 1, "project_id": 1})
+        if t and t["status"] in ("in_progress", "in_review") and t.get("assignee_id") == job["agent_id"]:
+            errors = sum(c["kind"] == "error" for c in t.get("checkpoints", [])) + 1
+            back = "failed" if errors >= 3 else "review" if t["status"] == "in_review" else "backlog"
+            await db.tasks.update_one({"id": job["task_id"]}, {"$set": {"status": back, "assignee_id": None},
+                                                               "$push": {"checkpoints": {"at": iso(), "kind": "error", "by": "Orchestrator",
+                                                                                         "text": "Got no result from the machine (it may have gone offline). Back in the queue."}}})
+            await activity("error", f"No result from the machine for '{t['title']}'; it went back to the queue", job["agent_id"], t["project_id"])
+        await db.agents.update_one({"id": job["agent_id"], "status": "working", "current_task_id": job["task_id"]},
+                                   {"$set": {"status": "idle", "current_task_id": None}})
+        running.discard(job["task_id"])
 
 
 async def release(task_id, agent_id):
