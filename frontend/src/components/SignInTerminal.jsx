@@ -31,20 +31,18 @@ export default function SignInTerminal({ vendor, label, open, onClose }) {
   useEffect(() => {
     if (!open || !vendor) return undefined;
     setState({ done: false, error: "" });
-    let ws, term, fit, observer, closeTimer, gotData = false, finished = false;
-    const start = requestAnimationFrame(() => {
-      term = new Terminal({ theme: THEME, fontSize: 13, cursorBlink: true, convertEol: false, fontFamily: "ui-monospace, Menlo, Consolas, monospace" });
-      fit = new FitAddon();
-      term.loadAddon(fit);
-      term.loadAddon(new WebLinksAddon((e, uri) => window.open(uri, "_blank", "noopener")));
-      term.open(box.current);
-      fit.fit();
-      term.focus();
-      const url = `${(BASE || window.location.origin).replace(/^http/, "ws")}/api/cli/signin/${vendor}`;
+    let ws, term, fit, observer, closeTimer, retryTimer, gotData = false, finished = false, stopped = false, retries = 0;
+    const url = `${(BASE || window.location.origin).replace(/^http/, "ws")}/api/cli/signin/${vendor}`;
+    const resize = () => { try { fit.fit(); } catch (e) { /* closed */ } if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows })); };
+
+    // A phone that switches to its browser for the device code often drops this socket. The sign-in keeps running
+    // on the server for 2 minutes, and reconnecting replays its output, so the code typed afterwards still arrives.
+    const connect = () => {
+      clearTimeout(retryTimer);
+      let replay = true;
       ws = new WebSocket(url);
       ws.binaryType = "arraybuffer";
-      const resize = () => { try { fit.fit(); } catch (e) { /* closed */ } if (ws.readyState === 1) ws.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows })); };
-      ws.onopen = resize;
+      ws.onopen = () => { retries = 0; setState({ done: false, error: "" }); resize(); };
       ws.onmessage = (m) => {
         if (typeof m.data === "string") {
           const msg = JSON.parse(m.data);
@@ -55,22 +53,44 @@ export default function SignInTerminal({ vendor, label, open, onClose }) {
           }
           return;
         }
+        if (replay && gotData) term.reset();  // a reconnect starts with the whole output again
+        replay = false;
         gotData = true;
         term.write(new Uint8Array(m.data));
       };
       ws.onclose = (e) => {
-        if (finished) return;
-        const error = REFUSED[e.code] || (!gotData ? "AgentOS refused the connection: reload the page and sign in again." : "");
-        if (error) setState({ done: false, error });
+        if (finished || stopped) return;
+        if (REFUSED[e.code]) return setState({ done: false, error: REFUSED[e.code] });
+        if (e.code === 4000) return setState({ done: false, error: "This sign-in was opened in another window." });
+        if (!gotData) return setState({ done: false, error: "AgentOS refused the connection: reload the page and sign in again." });
+        if (retries > 8) return setState({ done: false, error: "Lost the connection to AgentOS. Close this and sign in again." });
+        setState({ done: false, error: "Reconnecting…" });
+        retryTimer = setTimeout(connect, Math.min(1000 * 2 ** retries++, 15000));
       };
+    };
+    const onVisible = () => { if (document.visibilityState === "visible" && ws && ws.readyState === 3 && !finished && !stopped && gotData) connect(); };
+
+    const start = requestAnimationFrame(() => {
+      term = new Terminal({ theme: THEME, fontSize: 13, cursorBlink: true, convertEol: false, fontFamily: "ui-monospace, Menlo, Consolas, monospace" });
+      fit = new FitAddon();
+      term.loadAddon(fit);
+      term.loadAddon(new WebLinksAddon((e, uri) => window.open(uri, "_blank", "noopener")));
+      term.open(box.current);
+      fit.fit();
+      term.focus();
       const enc = new TextEncoder();
-      term.onData((d) => { if (ws.readyState === 1) ws.send(enc.encode(d)); });
+      term.onData((d) => { if (ws && ws.readyState === 1) ws.send(enc.encode(d)); });
+      connect();
       observer = new ResizeObserver(resize);
       observer.observe(box.current);
+      document.addEventListener("visibilitychange", onVisible);
     });
     return () => {
+      stopped = true;
       cancelAnimationFrame(start);
       clearTimeout(closeTimer);
+      clearTimeout(retryTimer);
+      document.removeEventListener("visibilitychange", onVisible);
       if (observer) observer.disconnect();
       if (ws && ws.readyState === 1 && !finished) ws.send(JSON.stringify({ type: "close" }));  // closed on purpose: end the CLI
       if (ws) ws.close();
@@ -80,7 +100,9 @@ export default function SignInTerminal({ vendor, label, open, onClose }) {
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose(state.done)}>
-      <DialogContent className="max-w-3xl bg-[#0E121A] border-white/10" data-testid="signin-terminal">
+      {/* Only the X closes it: Esc belongs to the terminal (Antigravity uses it), and a stray click must not end a sign-in */}
+      <DialogContent className="max-w-3xl bg-[#0E121A] border-white/10" data-testid="signin-terminal"
+        onEscapeKeyDown={(e) => e.preventDefault()} onInteractOutside={(e) => e.preventDefault()}>
         <DialogHeader>
           <DialogTitle className="font-heading text-slate-100">Sign in to {label}</DialogTitle>
           <DialogDescription className="text-slate-400" data-testid="signin-hint">{HINTS[vendor]}</DialogDescription>
