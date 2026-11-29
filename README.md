@@ -92,6 +92,7 @@ For a domain or IP, also allow ports 80 and 443 in your VPS provider's firewall.
 | **Shared Brain** | Company-wide or per-project memory, skills, plugins and MCP servers. It imports from and pushes to each CLI's own config, with live sync, a preview before each push and undo. Only pinned memories are pushed. |
 | **Team Chat** | Channels, project rooms and direct messages with every agent. |
 | **Files** | A shared project drive with versions and change history. Stored on this machine in `~/.agentos/files`, or in Emergent Object Storage when an Emergent key is set. |
+| **Code home** | A project can have its own git repository: cloned from GitHub, cloned from a folder on this machine, or started from the project's files. Every task works on its own branch, every agent run is a checkpoint you can undo, and changes to agent settings, git hooks or CI are flagged. |
 | **Git** | Shows repo branches and commits. Approved coding tasks get their own branch and pull request, which you merge from Approvals. Needs a GitHub token. |
 | **Agent Browser** | Live preview of a site with a DevTools-style inspector and "Send to agent". |
 | **Providers** | Bring your own keys: OpenRouter, Groq, Google AI Studio, Mistral, DeepSeek, Together, OpenAI, Ollama or any OpenAI-compatible API. |
@@ -234,8 +235,8 @@ docs/superpowers/     design documents and build plans for each feature
 
 ```bash
 cd backend
-python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py tests/test_verdict.py tests/test_usage_probe.py -n 0   # nothing else needed
-MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py tests/test_groundwork.py tests/test_pools.py -n 0
+python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py tests/test_verdict.py tests/test_usage_probe.py tests/test_workspace.py -n 0   # nothing else needed
+MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py tests/test_groundwork.py tests/test_pools.py tests/test_code_home.py -n 0
 ```
 
 `tests/test_cli_api.py`, `test_memory_api.py` and `test_loop_api.py` run against a live backend, **reset the workspace** and spend a few small Codex requests; see [`guide.md`](./guide.md) section 9. `tests/test_agentos_api.py` is the original regression suite for the staged flow and needs an Emergent key.
