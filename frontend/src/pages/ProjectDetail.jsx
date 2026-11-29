@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { Plus, Loader2, GitBranch, GitCommit, MessagesSquare, Check, X, Users, Repeat, Network, RefreshCw, ExternalLink } from "lucide-react";
 import { toast } from "sonner";
@@ -16,12 +16,62 @@ import { Sel } from "./Agents";
 import { ActivityFeed } from "./Overview";
 import { RequirementCard } from "./Ceo";
 
+const SOURCES = [["github", "GitHub repository"], ["local", "Folder on this machine"], ["new", "New repository from the project's files"]];
+
+// The project's own git repository: every task's work goes to a branch of it.
+function CodeHome({ pid, repo }) {
+  const [state, reload] = usePoll(`/projects/${pid}/code`, 30000);
+  const code = state?.code;
+  const [source, setSource] = useState("github");
+  const [origin, setOrigin] = useState("");
+  const [base, setBase] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (code) { setSource(code.source); setOrigin(code.origin || ""); setBase(code.base_branch || ""); }
+    else if (repo) setOrigin(repo);
+  }, [code?.source, code?.origin, repo]); // eslint-disable-line react-hooks/exhaustive-deps
+  const setup = async () => {
+    setBusy(true);
+    try {
+      const { data } = await api.post(`/projects/${pid}/code`, { source, origin: source === "new" ? null : origin, base_branch: base || null });
+      if (data.ready) toast.success("The project's repository is ready"); else toast.error(data.error || "Could not set up the repository");
+      reload();
+    } catch (e) { toast.error(e.response?.data?.detail || "Could not set up the repository"); }
+    setBusy(false);
+  };
+  return (
+    <Card className="p-4" data-testid="code-home">
+      <div className="text-sm text-slate-200">Code home</div>
+      <div className="text-xs text-slate-500 mt-0.5 mb-3">The project's own git repository. Each task works on its own branch, every agent run is a checkpoint you can undo, and nothing reaches the original until you approve the merge.</div>
+      {code?.ready ? (
+        <div className="text-xs text-slate-300 space-y-1" data-testid="code-ready">
+          <div><span className="text-emerald-300">Ready</span> · {SOURCES.find((s) => s[0] === code.source)?.[1]}{code.origin ? ` · ${code.origin}` : ""} · base branch <span className="font-mono">{code.base_branch}</span></div>
+          <div className="font-mono text-[11px] text-slate-500 break-all">{code.repo_path}</div>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <Sel testid="code-source" value={source} onChange={setSource} items={SOURCES} />
+          {source !== "new" && <Input data-testid="code-origin" value={origin} onChange={(e) => setOrigin(e.target.value)}
+            placeholder={source === "github" ? "https://github.com/owner/repo" : "C:\\path\\to\\your\\repo"} className="bg-white/[0.03] border-white/10" />}
+          <div className="flex gap-2">
+            <Input data-testid="code-base" value={base} onChange={(e) => setBase(e.target.value)} placeholder="Base branch (default: the repository's own)" className="bg-white/[0.03] border-white/10" />
+            <Button onClick={setup} disabled={busy || (source !== "new" && !origin.trim())} data-testid="code-setup-btn">{busy ? "Setting up…" : "Set up"}</Button>
+          </div>
+          {source === "github" && <div className="text-[11px] text-slate-500">Private repositories need a GitHub token in backend/.env. The token is used only for this one download and never stored in the repository.</div>}
+          {code?.error && <div className="text-xs text-rose-300" data-testid="code-error">{code.error}</div>}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 function GitPanel({ pid, repo, autoPr, onSave, onToggle }) {
   const [git] = usePoll(`/projects/${pid}/git`, 60000);
   const [gh] = usePoll("/github/status", 30000);
   const [url, setUrl] = useState(repo);
   return (
     <div className="space-y-4">
+      <CodeHome pid={pid} repo={repo} />
       <Card className="p-4 flex items-center gap-3" data-testid="auto-pr-card">
         <div className="flex-1"><div className="text-sm text-slate-200">Agents open a pull request for every approved coding task</div>
           <div className="text-xs text-slate-500 mt-0.5">{gh?.has_token ? "GitHub connected — each task gets its own branch (agentos/<agent>/<task>) and PR." : "Add a GitHub token to turn this on. Public repos are still readable without one."}</div></div>

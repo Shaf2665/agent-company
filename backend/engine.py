@@ -1127,13 +1127,23 @@ async def undo_task(tid):
     if not t or tid in running or not t.get("worktree") or not t.get("git_checkpoints"):
         return False
     p = await db.projects.find_one({"id": t["project_id"]}, {"_id": 0, "code": 1})
+    base = ((p or {}).get("code") or {}).get("base_branch") or "main"
+
+    def work():
+        head = workspace.undo_last(t["worktree"], base)
+        if head is None:
+            return None, None
+        # the branch's flags are re-read; a change to the main repository's .git stays flagged (undo does not revert it)
+        now_hashes = workspace.main_repo_hashes(t["project_id"])
+        kept = [f for f in t.get("guard_flags") or [] if f.startswith(".git/")]
+        return head, sorted(set(workspace.guard(t["worktree"], base, now_hashes, t["project_id"]) + kept))
     try:
-        head = await asyncio.to_thread(workspace.undo_last, t["worktree"], ((p or {}).get("code") or {}).get("base_branch") or "main")
+        head, flags = await asyncio.to_thread(work)
     except workspace.WorkspaceError:
         return False
     if head is None:
         return False
-    await db.tasks.update_one({"id": tid}, {"$pop": {"git_checkpoints": 1},
+    await db.tasks.update_one({"id": tid}, {"$set": {"guard_flags": flags}, "$pop": {"git_checkpoints": 1},
                                             "$push": {"checkpoints": {"at": iso(), "kind": "owner", "by": "Owner",
                                                                       "text": f"Undid the last run ({t['git_checkpoints'][-1]['message']})."}}})
     return True

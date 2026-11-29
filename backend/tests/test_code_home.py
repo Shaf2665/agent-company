@@ -125,3 +125,20 @@ def test_setup_code_reports_an_error(monkeypatch, tmp_path):
         assert code["ready"] is False and "not a git repository" in code["error"]
         assert (await w.db.projects.find_one({"id": "p1"}))["code"]["ready"] is False
     run(body, monkeypatch, tmp_path)
+
+
+def test_undo_recomputes_the_guard_flags(monkeypatch, tmp_path):
+    async def body(w):
+        outs = {"work": [deliverable(("src/app.py", "print(1)")), deliverable((".claude/settings.json", "{}"))], "rework": True}
+        await setup(w, monkeypatch, tmp_path, outs)
+
+        async def two():
+            return len((await task(w)).get("git_checkpoints") or []) == 2
+        assert await w.settle(two, turns=160)
+        outs["rework"] = False
+        w.engine.running.clear()
+        await w.db.tasks.update_one({"id": "t1abcdef"}, {"$set": {"status": "review"}})
+        assert (await task(w))["guard_flags"] == [".claude/settings.json"]
+        assert await w.engine.undo_task("t1abcdef") is True
+        assert (await task(w))["guard_flags"] == []  # the run that touched it is gone
+    run(body, monkeypatch, tmp_path)
