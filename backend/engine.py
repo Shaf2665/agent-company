@@ -327,6 +327,8 @@ async def apply_antigravity(snap):
 
 async def migrate_usage():
     """Usage records from before pools: Antigravity's estimate goes (its real numbers replace it), the rest become pool "all"."""
+    if "vendor" in await db.cli_usage.index_information():  # one record per vendor: pools need one per (vendor, account, pool)
+        await db.cli_usage.drop_index("vendor")
     await db.cli_usage.delete_many({"vendor": "antigravity", "pool": {"$exists": False}})
     await db.cli_usage.update_many({"pool": {"$exists": False}}, {"$set": {"pool": "all", "account": "unknown"}})
 

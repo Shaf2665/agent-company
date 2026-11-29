@@ -160,3 +160,13 @@ def test_probe_failure_marks_usage_unavailable(monkeypatch):
         docs = await db.cli_usage.find({"vendor": "antigravity"}, {"_id": 0}).to_list(10)
         assert docs and all(d["error"] == "unavailable" and d["windows"] for d in docs)  # last values kept, marked
     run(body, monkeypatch)
+
+
+def test_old_one_record_per_vendor_index_is_replaced(monkeypatch):
+    async def body(engine, db, agent, state):
+        from pymongo import ASCENDING, IndexModel
+        await db.cli_usage.create_indexes([IndexModel([("vendor", ASCENDING)], name="vendor", unique=True)])  # before pools
+        await engine.migrate_usage()
+        await engine.refresh_antigravity(force=True)  # two pools of one vendor must both be stored
+        assert await db.cli_usage.count_documents({"vendor": "antigravity"}) == 2
+    run(body, monkeypatch)

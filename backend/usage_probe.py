@@ -14,6 +14,7 @@ PROBE_TIMEOUT = 30
 ACCOUNT_TTL = 600
 MODELS_TTL = 3600
 _cache = {}
+WINDOW_LABELS = {"5h": "5-hour", "weekly": "Weekly"}
 
 
 def _iso():
@@ -63,7 +64,7 @@ def parse_usage(data, fetched_at):
             if not isinstance(b, dict) or b.get("disabled") or not isinstance(b.get("remaining_fraction"), (int, float)):
                 continue
             reset = b.get("reset_time") if isinstance(b.get("reset_time"), str) else None
-            windows.append({"key": str(b.get("id") or ""), "label": f"{g.get('name', '')} · {b.get('window', '')}".strip(" ·"),
+            windows.append({"key": str(b.get("id") or ""), "label": WINDOW_LABELS.get(b.get("window"), str(b.get("window") or "Limit")),
                             "window": str(b.get("window") or ""), "used_pct": max(0, min(100, round((1 - b["remaining_fraction"]) * 100))),
                             "resets_at": None if not reset or reset.startswith("1970") else reset})
         pools.append({"pool": _pool_id(g, buckets), "label": str(g.get("name") or ""), "models": [m for m in models if m],
