@@ -142,3 +142,49 @@ def test_undo_recomputes_the_guard_flags(monkeypatch, tmp_path):
         assert await w.engine.undo_task("t1abcdef") is True
         assert (await task(w))["guard_flags"] == []  # the run that touched it is gone
     run(body, monkeypatch, tmp_path)
+
+
+# ---------- review fixes ----------
+def test_a_failing_repository_write_never_reopens_finished_work(monkeypatch, tmp_path):
+    async def body(w):
+        await setup(w, monkeypatch, tmp_path, {"work": [deliverable(("src/app.py", "print(1)"))]})
+
+        def boom(*a, **k):
+            raise OSError("disk full")
+        monkeypatch.setattr(w.engine.workspace, "write_files", boom)
+
+        async def finished():
+            return any(c["kind"] == "git" for c in (await task(w))["checkpoints"])
+        assert await w.settle(finished)
+        t = await task(w)
+        assert t["status"] in ("review", "done", "in_review") and "error" not in [c["kind"] for c in t["checkpoints"]] and any(c["kind"] == "git" for c in t["checkpoints"])
+    run(body, monkeypatch, tmp_path)
+
+
+def test_a_different_source_needs_a_reset_first(monkeypatch, tmp_path):
+    async def body(w):
+        monkeypatch.setenv("AGENTOS_PROJECTS_DIR", str(tmp_path / "projects"))
+        assert (await w.engine.setup_code("p1", "local", origin=str(origin(tmp_path))))["ready"]
+        with pytest.raises(ValueError):
+            await w.engine.setup_code("p1", "new")
+        assert (await w.db.projects.find_one({"id": "p1"}))["code"]["source"] == "local"
+        assert await w.engine.reset_code("p1") is True
+        assert "code" not in await w.db.projects.find_one({"id": "p1"})
+        assert (await w.engine.setup_code("p1", "new"))["ready"]
+    run(body, monkeypatch, tmp_path)
+
+
+def test_a_pasted_token_is_never_stored(monkeypatch, tmp_path):
+    async def body(w):
+        monkeypatch.setenv("AGENTOS_PROJECTS_DIR", str(tmp_path / "projects"))
+        await w.engine.setup_code("p1", "github", origin="https://ghp_SECRET@github.com/acme/site")
+        assert "ghp_SECRET" not in str(await w.db.projects.find_one({"id": "p1"}, {"_id": 0}))
+    run(body, monkeypatch, tmp_path)
+
+
+def test_pull_requests_leave_protected_files_out():
+    import engine
+    out = deliverable(("src/a.py", "x"), (".github/workflows/ci.yml", "on: push"), (".claude/settings.json", "{}"))
+    files, left_out = engine.pr_files(out, "notes.md")
+    assert "src/a.py" in files and "notes.md" in files
+    assert ".github/workflows/ci.yml" not in files and sorted(left_out) == [".claude/settings.json", ".github/workflows/ci.yml"]

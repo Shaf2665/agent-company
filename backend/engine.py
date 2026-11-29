@@ -937,6 +937,14 @@ async def finalize(task_id, agent_id, mode, out):
         await check_stage(pid)
 
 
+def pr_files(output, fallback_path):
+    """The files a pull request carries, and the protected ones left out (agent config, hooks, CI, git files): those
+    could run with the repository's secrets as soon as the branch exists, before the owner approves anything."""
+    files = github.extract_files(output, fallback_path)
+    _, protected = workspace.split_protected([p for p in files if p != fallback_path])
+    return {k: v for k, v in files.items() if k not in protected}, protected
+
+
 async def open_pr(task_id, auto=False):
     task = await db.tasks.find_one({"id": task_id}, {"_id": 0})
     p = await db.projects.find_one({"id": task["project_id"]}, {"_id": 0, "docs": 0})
@@ -946,11 +954,12 @@ async def open_pr(task_id, auto=False):
     reviewer = await db.agents.find_one({"id": task.get("reviewer_id")}, {"_id": 0, "name": 1}) or {}
     slug = re.sub(r"[^a-z0-9]+", "-", task["title"].lower()).strip("-")[:40] or "task"
     branch = f"agentos/{re.sub(r'[^a-z0-9]+', '-', author['name'].lower())}/{slug}-{task_id[:6]}"
-    files = github.extract_files(task.get("output", ""), f".agentos/deliverables/{task['stage_key']}/{slug}.md")
+    files, left_out = pr_files(task.get("output", ""), f".agentos/deliverables/{task['stage_key']}/{slug}.md")
     reviews = "\n".join(f"- **{c['by']}**: {c['text'][:300]}" for c in task.get("checkpoints", []) if c["kind"] == "review")
     body = (f"Created by **{author['name']}** ({ROLES.get(author.get('role'), {}).get('label', 'agent')}) via AgentOS.\n\n"
             f"**Task:** {task['title']}\n\n{task['description'][:800]}\n\n**Peer review** ({reviewer.get('name', 'n/a')}):\n{reviews or '- n/a'}\n\n"
-            f"Files: {', '.join(files)}")
+            f"Files: {', '.join(files)}"
+            + (f"\n\nLeft out (protected; add them yourself if you want them): {', '.join(left_out)}" if left_out else ""))
     ch = await project_channel(p["id"])
     try:
         url, num = await github.create_pr(p["repo_url"], branch, f"[AgentOS] {task['title'][:80]}", body, files)
@@ -1075,6 +1084,11 @@ async def _drive_seed(pid):
 
 async def setup_code(pid, source, origin=None, base_branch=None):
     """Gives a project its own repository (GitHub clone, a folder on this machine, or new from the project's files)."""
+    origin = workspace.scrub_url(origin) or None  # a token pasted into the address is never stored or shown
+    p = await db.projects.find_one({"id": pid}, {"_id": 0, "code": 1}) or {}
+    old = p.get("code") or {}
+    if old.get("ready") and (old.get("source"), old.get("origin")) != (source, origin):
+        raise ValueError(f"This project already has a code home ({old.get('source')}). Reset it first to use another one.")
     seed = await _drive_seed(pid) if source == "new" else None
     token = github.token() if source == "github" else None
     code = {"source": source, "origin": origin, "base_branch": base_branch}
@@ -1109,7 +1123,7 @@ async def commit_task_work(task, agent, out):
         return wt, written, sha, workspace.guard(wt, base, before, pid)
     try:
         wt, written, sha, flags = await asyncio.to_thread(work)
-    except workspace.WorkspaceError as e:  # never fails the task: the work is still in its output and the drive
+    except Exception as e:  # never fails or reopens the task: the work is still in its output and the drive
         await db.tasks.update_one({"id": tid}, {"$push": {"checkpoints": {"at": iso(), "kind": "git", "by": "Orchestrator",
                                                                           "text": f"Could not save the work to the repository: {str(e)[:300]}"}}})
         return
@@ -1119,6 +1133,17 @@ async def commit_task_work(task, agent, out):
     await db.tasks.update_one({"id": tid}, upd)
     if flags:
         await activity("guard", f"{agent['name']} changed protected files in \"{task['title']}\": {', '.join(flags[:5])}", agent["id"], pid)
+
+
+async def reset_code(pid):
+    """Removes AgentOS's copy of the project's code and forgets its branches. The owner's original is untouched."""
+    if any(t["id"] in running for t in await db.tasks.find({"project_id": pid}, {"_id": 0, "id": 1}).to_list(1000)):
+        return False
+    await asyncio.to_thread(workspace.reset_repo, pid)
+    await db.projects.update_one({"id": pid}, {"$unset": {"code": ""}})
+    await db.tasks.update_many({"project_id": pid}, {"$unset": {"branch": "", "worktree": "", "git_checkpoints": "", "guard_flags": ""}})
+    await activity("git", "Code home reset: AgentOS's copy of the project was removed", None, pid)
+    return True
 
 
 async def undo_task(tid):

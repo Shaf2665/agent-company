@@ -594,7 +594,18 @@ async def set_project_code(pid: str, body: CodeIn):
         raise HTTPException(400, "Choose GitHub, a folder on this machine, or a new repository")
     if not await db.projects.find_one({"id": pid}, {"_id": 0, "id": 1}):
         raise HTTPException(404, "Project not found")
-    return await engine.setup_code(pid, body.source, (body.origin or "").strip() or None, (body.base_branch or "").strip() or None)
+    try:
+        return await engine.setup_code(pid, body.source, (body.origin or "").strip() or None, (body.base_branch or "").strip() or None)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+@api.post("/projects/{pid}/code/reset")
+async def reset_project_code(pid: str):
+    """Removes AgentOS's copy of the project's code (the original is untouched), so another source can be set up."""
+    if not await engine.reset_code(pid):
+        raise HTTPException(409, "An agent is working on this project; stop it first")
+    return {"ok": True}
 
 
 @api.post("/tasks/{tid}/undo")

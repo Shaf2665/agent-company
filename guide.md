@@ -249,7 +249,7 @@ Open a project from **Projects**.
 - **Folder on this machine:** the path of a git repository you already have. AgentOS works on its own copy, so your folder isn't touched.
 - **New repository from the project's files:** starts one from the project drive.
 
-After that, each task gets its own branch, and every agent run is saved on it as a checkpoint. In the task, **Undo last run** removes the latest checkpoint. A red note lists protected files the run changed (agent settings, git hooks, CI): check them before merging. Nothing reaches your original repository until you approve the merge.
+To use another source later, press **Reset** on the card. It removes only AgentOS's copy and its task branches; your original is untouched. After that, each task gets its own branch, and every agent run is saved on it as a checkpoint. In the task, **Undo last run** removes the latest checkpoint. A red note lists protected files the run changed (agent settings, git hooks, CI): check them before merging. Nothing reaches your original repository until you approve the merge.
 
 ### 5.5 Approvals
 

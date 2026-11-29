@@ -141,12 +141,17 @@ Rules:
 - **A project's code home (`backend/workspace.py`, plain functions over the git CLI):**
   - **Where things live:** `<AGENTOS_PROJECTS_DIR or ~/.agentos/projects>/<pid>/repo`, with a worktree per task in `…/work/<task_id>` on branch `agentos/<agent>/<task>-<id6>`.
   - **Agents never commit:** AgentOS checkpoints each run, with the `AgentOS-Checkpoint` trailer.
+  - **Worktree git commands name the real git folder** (`--git-dir <repo>/.git/worktrees/<task> --work-tree <wt>`, `workspace._wt`), so a rewritten `.git` file in a worktree can't steer AgentOS's git.
+  - **Every git command also sets `core.fsmonitor=false` and drops inherited `GIT_*` variables.**
   - **No git hook ever runs** (every command uses `core.hooksPath` pointed at the null device and commits with `--no-verify`).
   - **Git tokens** are passed only through `GIT_CONFIG_*` environment variables for that one command, never in arguments, `.git/config` or remote URLs.
-  - **File paths** an agent names go through `safe_rel` (no absolute paths, drive letters, `..` or `.git`).
+  - **File paths** an agent names go through `safe_rel`. It rejects absolute paths, drive letters, `..`, `.git` in any case or with trailing dots or spaces, `:` streams, 8.3 short names, device names and characters Windows forbids. `write_files` re-checks the resolved path, so a symlink can't reach outside or into `.git`. Pull requests through the Contents API leave protected files out (`engine.pr_files`).
   - **The guard** flags changes under `.claude/`, `.cursor/`, `.agents/`, `.codex/`, `.gemini/`, `.husky/`, `.vscode/`, `.github/workflows/`, `.mcp.json`, `.git*`, and the main repo's `.git/config` and hooks.
   - **Coding-agent CLIs** get `workspace.run_env()`: an allowlist with no AgentOS secrets.
-  - **Dependencies:** `workspace.prepare()` installs them from the lockfile with install scripts off and binary-only Python packages, inside bubblewrap on Linux or `sandbox-exec` on macOS.
+  - **Dependencies:** `workspace.prepare()` installs them from the lockfile with install scripts off and binary-only Python packages, **only** inside an OS sandbox: bubblewrap on Linux (`--unshare-all --share-net --new-session`, credential folders hidden, the backend `.env` masked) or `sandbox-exec` on macOS (credential reads denied).
+    - No sandbox (Windows): nothing is installed.
+    - Repo-provided tool config (`.yarnrc*`, `.pnpmfile.cjs`, `.npmrc`, `.venv`) means nothing is installed.
+  - **Changing a code home's source** needs **Reset**, which removes AgentOS's copy only.
   - **Projects without a code home** behave exactly as before.
 - **Subscription quotas are per (vendor, account, pool)** (`cli_usage`, unique index `pool`):
   - **Pools come only from provider data.** Antigravity models map through `agy models` labels to the `/usage` group lists (`usage_probe.pool_for_model`); anything else has no pool and is paused only by its own limit errors. The other vendors have one pool, `all`.

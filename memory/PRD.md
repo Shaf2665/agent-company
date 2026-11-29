@@ -91,10 +91,17 @@ Upgrade 2: native Hermes Agent, OpenClaw and other agents; agent collaboration; 
     - a guard that flags agent config, hooks, CI and main-repo `.git` changes;
     - git hooks never run;
     - `run_env()` keeps AgentOS secrets away from agent CLIs;
-    - `prepare()` installs dependencies without running project code (install scripts off, binary-only; bubblewrap on Linux, `sandbox-exec` on macOS).
+    - `prepare()` installs dependencies only inside an OS sandbox (bubblewrap on Linux with credentials hidden, `sandbox-exec` on macOS), with install scripts off and binary-only packages. On Windows, or when the project carries its own package-tool config, nothing is installed. The review showed a planted `.pth` file could run code otherwise.
+  - Security review fixes:
+    - a `.git.` path could overwrite a worktree's `.git` file and make AgentOS's own `git add` run a planted fsmonitor command (shown by the reviewer). It's closed twice over: paths are hardened against Windows tricks, and every worktree git command names the real git folder;
+    - a base branch that existed only on the origin sent the first commit onto the base;
+    - the guard missed case, non-ASCII and nested `.gitattributes`;
+    - a half-built repo was treated as ready, and a new **Reset** handles source changes;
+    - protected files are left out of GitHub pull requests;
+    - a pasted token is scrubbed from the origin.
   - Agents are still read-only. Their `File:` blocks are written into the task's worktree and checkpointed, so phase 4 can review real branches. `extract_files` keeps dot-files (it used to turn `.claude/…` into `claude/…`).
   - Dashboard: a Code home card in the Git tab; the task sheet shows the branch, checkpoints, Undo, and protected-file warnings.
-  - Not verified: GitHub cloning of a private repository (the token path is tested with a stub); prepare inside bubblewrap or `sandbox-exec` (only Windows was available). Codex's own Windows sandbox wasn't used for installs: it blocks the network and behaved inconsistently (cmd could write, PowerShell couldn't).
+  - Not verified: GitHub cloning of a private repository (the token path is tested with a stub); prepare inside bubblewrap or `sandbox-exec` (only Windows was available, so those argument lists are tested, not run). Codex's own Windows sandbox wasn't used: it blocks the network and behaved inconsistently (cmd could write, PowerShell couldn't).
 - DONE 2026-11-29: Native agents, phase 2: quotas by vendor, account and pool, with real Antigravity usage (design: docs/superpowers/specs/2026-11-28-native-agents-design.md)
   - `usage_probe.py` reads Antigravity's real 5-hour and weekly windows per model pool, its AI credit balance and its default model from agy's print-mode answers (`/usage`, `/credits`, `/model`). These never start a turn, so no quota is spent. It also reads the signed-in account for Claude (auth status), Codex (`auth.json` account id only) and Cursor (status).
   - `cli_usage` records are keyed by vendor, account and pool. Each agent mirrors only its own pool; a model the provider doesn't place in a pool gets none. Cooldown is per pool. Restore re-checks every applicable window first: Antigravity with a fresh read, Claude and Codex with the provider's own reset times. Stale or unreadable numbers never pause or restore anyone.

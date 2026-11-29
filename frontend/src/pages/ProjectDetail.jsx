@@ -26,6 +26,13 @@ function CodeHome({ pid, repo }) {
   const [origin, setOrigin] = useState("");
   const [base, setBase] = useState("");
   const [busy, setBusy] = useState(false);
+  const [armed, setArmed] = useState(false);
+  const reset = async () => {
+    if (!armed) { setArmed(true); return; }
+    try { await api.post(`/projects/${pid}/code/reset`); toast.success("AgentOS's copy was removed; your original is untouched"); reload(); }
+    catch (e) { toast.error(e.response?.data?.detail || "Could not reset"); }
+    setArmed(false);
+  };
   useEffect(() => {
     if (code) { setSource(code.source); setOrigin(code.origin || ""); setBase(code.base_branch || ""); }
     else if (repo) setOrigin(repo);
@@ -47,6 +54,8 @@ function CodeHome({ pid, repo }) {
         <div className="text-xs text-slate-300 space-y-1" data-testid="code-ready">
           <div><span className="text-emerald-300">Ready</span> · {SOURCES.find((s) => s[0] === code.source)?.[1]}{code.origin ? ` · ${code.origin}` : ""} · base branch <span className="font-mono">{code.base_branch}</span></div>
           <div className="font-mono text-[11px] text-slate-500 break-all">{code.repo_path}</div>
+          <button onClick={reset} onBlur={() => setArmed(false)} data-testid="code-reset-btn" className={`text-[11px] ${armed ? "text-rose-300" : "text-slate-500 hover:text-slate-300"}`}>
+            {armed ? "Click again to remove AgentOS's copy and its task branches" : "Reset (use another source)"}</button>
         </div>
       ) : (
         <div className="space-y-2">
