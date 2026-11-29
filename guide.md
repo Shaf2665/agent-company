@@ -359,11 +359,11 @@ cd backend
 .venv\Scripts\activate
 
 # no database or server needed
-python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py -n 0
+python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py tests/test_verdict.py -n 0
 
 # needs MongoDB running
 $env:MONGO_URL = "mongodb://localhost:27017"
-python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py -n 0
+python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py tests/test_groundwork.py -n 0
 
 # needs the backend running; these RESET the workspace and spend a few small Codex requests
 $env:REACT_APP_BACKEND_URL = "http://localhost:8001"

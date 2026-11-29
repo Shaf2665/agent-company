@@ -37,6 +37,8 @@ class World:
         memory.invalidate()
         engine.init(db)
         engine.running.clear()
+        engine.jobs.clear()
+        engine.stopping.clear()
         self.engine, self.loop = engine, loop
         base = {"vendor": "codex", "runtime": "builtin", "model": "x", "status": "idle", "enabled": True, "quota_used": 0, "quota_limit": 10**9,
                 "window_hours": 5, "reset_at": engine.iso(engine.now() + timedelta(hours=5)), "stats": {}}

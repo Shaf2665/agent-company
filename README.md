@@ -234,8 +234,8 @@ docs/superpowers/     design documents and build plans for each feature
 
 ```bash
 cd backend
-python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py -n 0   # nothing else needed
-MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py -n 0
+python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py tests/test_verdict.py -n 0   # nothing else needed
+MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py tests/test_groundwork.py -n 0
 ```
 
 `tests/test_cli_api.py`, `test_memory_api.py` and `test_loop_api.py` run against a live backend, **reset the workspace** and spend a few small Codex requests; see [`guide.md`](./guide.md) section 9. `tests/test_agentos_api.py` is the original regression suite for the staged flow and needs an Emergent key.
@@ -260,6 +260,7 @@ MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/
 | Something else went wrong | `agentos status`, then the logs in `~/.agentos/logs/` (`backend.log`, `mongod.log`) |
 | `pip install -r requirements.txt` fails | Use `requirements-local.txt` (section 3) |
 | Pull requests not created | Add `GITHUB_TOKEN`, set the project's GitHub URL (Project → Git), and make sure the repo has at least one commit |
+| A task stays "in progress" after its machine went offline | AgentOS gives up on a connector job with no result after 35 minutes (`AGENTOS_CONNECTOR_TIMEOUT` + 5 min) and requeues the task. Press **Stop** in the task to do it now |
 | Connector shows offline | Check the `--server` URL and token. The machine must reach the server over HTTPS |
 | Agent Browser can't open a page | Use a public URL or a tunnel. Some sites block server fetches; try with **Run scripts** on |
 | Remote access: the browser shows a certificate error, or nothing loads | The domain must point at this server (DNS A record) and ports 80 and 443 must be open, also in your VPS provider's firewall. Details are in `~/.agentos/logs/caddy.log` |

@@ -21,7 +21,6 @@ EXES = {"claude_code": ["claude"], "codex": ["codex"], "copilot": ["copilot"],
 LIMIT_WORDS = ["usage limit", "rate limit", "limit reached", "hit your limit", "too many requests", "quota exceeded", "exceeded your"]
 # Model names reach the command line, and npm .cmd shims on Windows run through cmd.exe: allow plain identifiers only.
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
-ARG_PROMPT_MAX = 30000  # agy takes the prompt as an argument; Windows caps a command line near 32k characters
 WINDOW_LABELS = {"five_hour": "5-hour", "seven_day": "Weekly", "seven_day_overage_included": "Weekly incl. overage"}
 _cache = None
 
@@ -39,27 +38,51 @@ def _which(vendor):
     return None
 
 
-def _exec(argv, stdin=None, timeout=30, cwd=None):
-    """Runs a command and returns (exit code, stdout, stderr). On timeout the whole process tree is killed:
-    a .cmd shim's node child would otherwise keep the pipes open and block forever."""
+_procs, _stopped = {}, set()  # running CLI processes by key (a task id), and keys the owner stopped
+
+
+def _kill_tree(p):
+    """Ends a process and its children: a .cmd shim's node child would otherwise live on and keep the pipes open."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    else:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def stop(key):
+    """Kills the CLI process running under `key`. True when there was one."""
+    p = _procs.get(key)
+    if not p:
+        return False
+    _stopped.add(key)
+    _kill_tree(p)
+    return True
+
+
+def _exec(argv, stdin=None, timeout=30, cwd=None, key=None):
+    """Runs a command and returns (exit code, stdout, stderr). On timeout the whole process tree is killed.
+    With a key, `stop(key)` can end it early."""
     p = subprocess.Popen(argv, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", cwd=cwd,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), start_new_session=os.name != "nt")
+    if key:
+        _procs[key] = p
     try:
         out, err = p.communicate(stdin, timeout=timeout)
     except subprocess.TimeoutExpired:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True)
-        else:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
+        _kill_tree(p)
         try:
             p.communicate(timeout=5)
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
         raise
+    finally:
+        if key:
+            _procs.pop(key, None)
     return p.returncode, out or "", err or ""
 
 
@@ -125,7 +148,10 @@ def build(vendor, exe, model, prompt):
     if vendor == "copilot":
         return [exe, "--output-format", "json", "-s"] + (["--model", m] if m else []), prompt
     if vendor == "antigravity":
-        return [exe, "--output-format", "stream-json", "--mode", "plan"] + (["--model", m] if m else []) + ["-p=" + prompt[-ARG_PROMPT_MAX:]], None
+        # the documented stdin form (one NDJSON user event): no command-line length cap, nothing for cmd.exe to parse.
+        # Never --disable-slash-commands here: agy then ignores --mode plan (it warns so), which would drop read-only.
+        return ([exe, "--output-format", "stream-json", "--input-format", "stream-json", "--mode", "plan"] + (["--model", m] if m else []),
+                json.dumps({"event": "user", "message": {"content": prompt}}) + "\n")
     if vendor == "cursor":
         return [exe, "-p", "--mode", "ask", "--trust", "--output-format", "stream-json"] + (["--model", m] if m else []), prompt
     raise ValueError(f"{vendor} cannot run as a local subscription CLI")
@@ -242,8 +268,8 @@ def workdir():
     return path
 
 
-def run(vendor, model, prompt, timeout=None):
-    """Runs one prompt through the vendor's CLI. Blocking; never raises for a CLI failure."""
+def run(vendor, model, prompt, timeout=None, key=None, folder=None):
+    """Runs one prompt through the vendor's CLI. Blocking; never raises for a CLI failure. `stop(key)` ends it early."""
     fail = {"ok": False, "text": "", "tokens": None, "requests": None, "windows": None, "plan": None, "limit_hit": False}
     if vendor not in VENDORS_CLI:
         return {**fail, "error": f"{vendor} cannot run as a local subscription CLI"}
@@ -257,12 +283,23 @@ def run(vendor, model, prompt, timeout=None):
     argv, stdin = build(vendor, exe, model, prompt)
     if stdin is None and exe.lower().endswith((".cmd", ".bat")):  # a prompt must never reach cmd.exe as an argument
         return {**fail, "error": f"{label} is installed as a script wrapper, which cannot take a prompt safely"}
+    cwd = workdir()
+    if folder:  # a task run: the agent's own folder, emptied first (one per agent keeps the CLIs' per-folder state bounded)
+        cwd = os.path.join(cwd, "runs", re.sub(r"[^A-Za-z0-9_-]", "_", folder)[:64])
+        shutil.rmtree(cwd, ignore_errors=True)
+        os.makedirs(cwd, exist_ok=True)
     try:
-        code, out, err = _exec(argv, stdin, timeout, workdir())
+        code, out, err = _exec(argv, stdin, timeout, cwd, key=key)
     except subprocess.TimeoutExpired:
+        if key in _stopped:
+            _stopped.discard(key)
+            return {**fail, "stopped": True, "error": "Stopped by the owner"}
         return {**fail, "error": f"{label} timed out after {timeout}s"}
     except OSError as e:
         return {**fail, "error": f"Could not start {label}: {e}"}
+    if key in _stopped:
+        _stopped.discard(key)
+        return {**fail, "stopped": True, "error": "Stopped by the owner"}
     try:
         r = parse(vendor, out)
     except Exception:  # an output shape we have never seen must fail this one call, not the caller

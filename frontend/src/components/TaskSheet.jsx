@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { History, Send, GitPullRequest } from "lucide-react";
+import { History, Send, GitPullRequest, Square } from "lucide-react";
 import { toast } from "sonner";
 import { api, timeAgo } from "../lib/api";
 import { useStore } from "../lib/store";
@@ -9,7 +9,7 @@ import { Textarea } from "./ui/textarea";
 import { AgentAvatar, RoleTag, TaskStatus } from "./common";
 import { Sel } from "../pages/Agents";
 
-const KIND = { output: "text-sky-300", review: "text-amber-300", handoff: "text-violet-300", owner: "text-emerald-300", escalation: "text-rose-300", error: "text-rose-400", partial: "text-violet-300", vision: "text-pink-300", consult: "text-sky-300" };
+const KIND = { stopped: "text-slate-300", output: "text-sky-300", review: "text-amber-300", handoff: "text-violet-300", owner: "text-emerald-300", escalation: "text-rose-300", error: "text-rose-400", partial: "text-violet-300", vision: "text-pink-300", consult: "text-sky-300" };
 
 export default function TaskSheet({ taskId, onClose, onChange }) {
   const { agents, byId } = useStore();
@@ -33,6 +33,10 @@ export default function TaskSheet({ taskId, onClose, onChange }) {
     catch (e) { toast.error(e.response?.data?.detail || "Could not open PR"); }
     setPrBusy(false);
   };
+  const stop = async () => {
+    try { await api.post(`/tasks/${taskId}/stop`); toast.success("Stopped. The task went back to the queue."); onChange?.(); }
+    catch (e) { toast.error(e.response?.data?.detail || "Could not stop the task"); }
+  };
   const a = t && byId[t.assignee_id];
   return (
     <Sheet open={!!taskId} onOpenChange={(o) => !o && onClose()}>
@@ -40,7 +44,8 @@ export default function TaskSheet({ taskId, onClose, onChange }) {
         {t && (
           <>
             <SheetHeader><SheetTitle className="font-heading text-slate-50 text-left pr-6">{t.title}</SheetTitle></SheetHeader>
-            <div className="flex flex-wrap gap-2 mt-3 items-center"><TaskStatus status={t.status} /><RoleTag role={t.role} />{t.handoffs > 0 && <span className="text-[11px] text-violet-300">{t.handoffs} handoff(s)</span>}</div>
+            <div className="flex flex-wrap gap-2 mt-3 items-center"><TaskStatus status={t.status} /><RoleTag role={t.role} />{t.handoffs > 0 && <span className="text-[11px] text-violet-300">{t.handoffs} handoff(s)</span>}
+              {["in_progress", "in_review"].includes(t.status) && <Button size="sm" variant="secondary" onClick={stop} className="ml-auto" data-testid="task-stop-btn"><Square className="h-3 w-3 mr-1" />Stop</Button>}</div>
             <p className="text-sm text-slate-400 mt-4 prose-out">{t.description}</p>
             <div className="mt-5 p-3 rounded-lg bg-white/[0.02] border border-white/5 text-sm">
               <div className="flex items-center gap-2">{a ? <><AgentAvatar agent={a} size={22} /><span>{a.name}</span></> : <span className="text-slate-500">Unassigned — the orchestrator will pick the best agent</span>}</div>

@@ -1,4 +1,6 @@
 # Unit tests for cli.py against real captured CLI output. Run: python -m pytest tests/test_cli.py -n 0
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -98,7 +100,8 @@ def test_build_commands():
     assert cli.build("codex", "codex", "gpt-6-luna", "hi")[0][-3:] == ["-m", "gpt-6-luna", "-"]
     assert cli.build("copilot", "copilot", "default", "hi") == (["copilot", "--output-format", "json", "-s"], "hi")
     assert cli.build("antigravity", "agy", "m1", "hi") == (
-        ["agy", "--output-format", "stream-json", "--mode", "plan", "--model", "m1", "-p=hi"], None)
+        ["agy", "--output-format", "stream-json", "--input-format", "stream-json", "--mode", "plan", "--model", "m1"],
+        '{"event": "user", "message": {"content": "hi"}}\n')
     assert cli.build("cursor", "cursor-agent", "auto", "hi") == (
         ["cursor-agent", "-p", "--mode", "ask", "--trust", "--output-format", "stream-json", "--model", "auto"], "hi")
 
@@ -107,10 +110,11 @@ def test_build_commands():
 def test_build_is_read_only_and_keeps_prompt(vendor):
     argv, stdin = cli.build(vendor, "exe", "default", NASTY)
     assert not FORBIDDEN & set(argv)
+    assert not any(NASTY[:40] in a for a in argv)  # the prompt never reaches the command line
     if vendor == "antigravity":
-        assert stdin is None and argv[-1] == "-p=" + NASTY[-30000:]
+        assert json.loads(stdin) == {"event": "user", "message": {"content": NASTY}} and stdin.count("\n") == 1
     else:
-        assert stdin == NASTY and NASTY not in argv
+        assert stdin == NASTY
 
 
 def fake_exec(code=0, out="", err=""):
@@ -171,10 +175,12 @@ def test_listed_model_names_are_accepted():
         assert cli.MODEL_RE.match(m)
 
 
-def test_run_refuses_a_prompt_argument_through_a_script_wrapper(monkeypatch):
-    monkeypatch.setattr(cli.shutil, "which", lambda n: "C:/x/agy.CMD")
-    monkeypatch.setattr(cli, "_exec", lambda *a, **k: pytest.fail("the CLI must not be started"))
-    assert "script wrapper" in cli.run("antigravity", "default", "hi & calc")["error"]
+def test_script_wrapper_is_safe_because_the_prompt_goes_on_stdin(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(cli.shutil, "which", lambda n, path=None: "C:/x/agy.CMD")
+    monkeypatch.setattr(cli, "_exec", lambda argv, stdin=None, *a, **k: seen.update(argv=argv, stdin=stdin) or (0, "", ""))
+    cli.run("antigravity", "default", "hi & calc")
+    assert not any("calc" in a for a in seen["argv"]) and "hi & calc" in seen["stdin"]
 
 
 @pytest.mark.parametrize("vendor,out", [
@@ -208,3 +214,49 @@ def test_run_not_installed(monkeypatch):
 
 def test_run_unknown_vendor():
     assert cli.run("aider", "default", "hi")["ok"] is False
+
+
+def test_stop_kills_a_running_exec():
+    import threading
+    out = {}
+    th = threading.Thread(target=lambda: out.setdefault("r", cli._exec([sys.executable, "-c", "import time; time.sleep(60)"], None, 120, None, key="t1")))
+    start = time.time()
+    th.start()
+    for _ in range(100):
+        if "t1" in cli._procs:
+            break
+        time.sleep(0.05)
+    assert cli.stop("t1") is True
+    th.join(15)
+    assert not th.is_alive() and time.time() - start < 15
+    assert cli.stop("nope") is False
+
+
+def test_stopped_run_reports_it(monkeypatch):
+    monkeypatch.setattr(cli.shutil, "which", lambda n, path=None: "exe")
+
+    def stopped(argv, stdin=None, timeout=30, cwd=None, key=None):
+        cli._stopped.add(key)
+        return -9, "", ""
+    monkeypatch.setattr(cli, "_exec", stopped)
+    r = cli.run("codex", "default", "hi", key="t9")
+    assert r["ok"] is False and r["stopped"] is True and "Stopped" in r["error"] and "t9" not in cli._stopped
+
+
+def test_task_runs_reuse_one_emptied_folder_per_agent(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setenv("AGENTOS_WORKDIR", str(tmp_path))
+    monkeypatch.setattr(cli.shutil, "which", lambda n, path=None: "exe")
+
+    def record(argv, stdin=None, timeout=30, cwd=None, key=None):
+        seen.append(cwd)
+        if Path(cwd).parent.name == "runs":
+            assert os.listdir(cwd) == []  # emptied before each run
+            Path(cwd, "leftover.txt").write_text("x")
+        return 0, "", ""
+    monkeypatch.setattr(cli, "_exec", record)
+    cli.run("codex", "default", "hi", folder="agent1")
+    cli.run("codex", "default", "hi", folder="agent1")
+    assert seen == [str(tmp_path / "runs" / "agent1")] * 2
+    cli.run("codex", "default", "hi")  # chat and planning: the shared work folder, as before
+    assert seen[-1] == str(tmp_path)

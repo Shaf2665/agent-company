@@ -573,6 +573,18 @@ async def get_task(tid: str):
     return t
 
 
+@api.post("/tasks/{tid}/stop")
+async def stop_task(tid: str):
+    """Stops the agent working on this task; the task goes back to the queue (not counted as an error)."""
+    if not await db.tasks.find_one({"id": tid}, {"_id": 0, "id": 1}):
+        raise HTTPException(404, "Task not found")
+    if not await engine.stop_task(tid):
+        raise HTTPException(409, "No agent is working on this task")
+    t = await db.tasks.find_one({"id": tid}, {"_id": 0, "title": 1, "project_id": 1})
+    await activity("stop", f"Owner stopped the agent working on \"{t['title']}\"", None, t["project_id"])
+    return {"ok": True}
+
+
 @api.patch("/tasks/{tid}")
 async def patch_task(tid: str, body: TaskPatch):
     t = await db.tasks.find_one({"id": tid}, P)
@@ -592,8 +604,9 @@ async def patch_task(tid: str, body: TaskPatch):
             upd["assignee_id"] = None
     if body.priority is not None:
         upd["priority"] = body.priority
-    if body.note:
-        push = {"checkpoints": {"at": iso(), "kind": "owner", "by": "Owner", "text": body.note}}
+    if body.note or body.status or body.assignee_id:  # an owner move also restarts the error count (engine.errors_since_owner)
+        push = {"checkpoints": {"at": iso(), "kind": "owner", "by": "Owner",
+                                "text": body.note or f"Owner moved it to {upd.get('status', 'another agent')}."}}
     op = {"$set": upd}
     if push:
         op["$push"] = push
@@ -927,6 +940,8 @@ async def decide(apid: str, body: DecideIn):
                                      body.note or "Owner requested changes.", st["role"], 3, "owner")
     elif ap["type"] == "complete" and approved:
         await db.projects.update_one({"id": p["id"]}, {"$set": {"status": "completed", "completed_at": iso()}})
+    elif ap["type"] == "escalation" and ap.get("reason") == "no_verdict":  # the owner stands in for a reviewer who gave no verdict
+        await engine.resolve_no_verdict(ap["task_id"], approved, body.note)
     elif ap["type"] == "escalation":
         await db.tasks.update_one({"id": ap["task_id"]}, {"$set": {"status": "backlog", "assignee_id": None},
                                                           "$push": {"checkpoints": {"at": iso(), "kind": "owner", "by": "Owner",
@@ -1069,6 +1084,8 @@ async def connector_upload(token: str = Form(...), job_id: str = Form(...), path
     job = await db.connector_jobs.find_one({"id": job_id, "connector_id": c["id"]}, P)
     if not job or not job.get("project_id"):
         raise HTTPException(404, "Job not found")
+    if not await engine.connector_job_live(job):  # stopped or given up on: its files must not land in the drive either
+        return {"ok": True, "ignored": True}
     data = await file.read()
     if len(data) > 10 * 1024 * 1024:
         raise HTTPException(413, "File too large to sync")
@@ -1098,6 +1115,9 @@ async def connector_result(body: ResultIn):
     job = await db.connector_jobs.find_one({"id": body.job_id, "connector_id": c["id"]}, P)
     if not job:
         raise HTTPException(404, "Job not found")
+    if not await engine.connector_job_live(job):  # stopped by the owner or given up on: a late result changes nothing
+        await db.connector_jobs.update_one({"id": job["id"]}, {"$set": {"late_output": body.output[:20000], "late_at": iso()}})
+        return {"ok": True, "ignored": True}
     await db.connector_jobs.update_one({"id": job["id"]}, {"$set": {"status": "done" if body.ok else "failed", "output": body.output[:20000], "finished_at": iso()}})
     agent = await db.agents.find_one({"id": job["agent_id"]}, P)
     engine.running.discard(job["task_id"])
@@ -1113,8 +1133,8 @@ async def connector_result(body: ResultIn):
         await engine.finalize(job["task_id"], agent["id"], job["mode"], body.output)
     else:
         failing = await db.tasks.find_one({"id": job["task_id"]}, {"_id": 0, "requirement_id": 1, "checkpoints": 1}) or {}
-        errors = sum(c["kind"] == "error" for c in failing.get("checkpoints", [])) + 1
-        gave_up = failing.get("requirement_id") and errors >= 3  # same rule as for agents the backend runs itself
+        errors = engine.errors_since_owner(failing.get("checkpoints")) + 1
+        gave_up = errors >= 3  # same rule as for agents the backend runs itself
         await db.tasks.update_one({"id": job["task_id"]}, {"$set": {"status": "failed" if gave_up else "review" if job["mode"] == "review" else "backlog", "assignee_id": None},
                                                            "$push": {"checkpoints": {"at": iso(), "kind": "error", "by": agent["name"], "text": body.output[:500]}}})
     return {"ok": True}

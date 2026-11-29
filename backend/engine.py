@@ -15,9 +15,20 @@ import memory
 log = logging.getLogger("agentos.engine")
 MAX_PARALLEL = 3
 CONNECTOR_ONLINE_SECS = 90
+CONNECTOR_JOB_SECS = int(os.environ.get("AGENTOS_CONNECTOR_TIMEOUT") or 1800) + 300  # a job with no result after this is given up
 
 db = None
 running: set = set()
+jobs: dict = {}  # task id -> the asyncio task running it, so the owner can stop it (removed once finalize starts)
+stopping: set = set()  # task ids the owner stopped; any other cancellation is a shutdown
+
+
+def errors_since_owner(checkpoints):
+    """Errors since the owner last touched the task: moving a failed task back to the backlog gives it three fresh tries."""
+    n = 0
+    for c in checkpoints or []:
+        n = 0 if c.get("kind") == "owner" else n + (c.get("kind") == "error")
+    return n
 
 
 def init(database):
@@ -89,14 +100,21 @@ async def provider_complete(provider_id, model, system, prompt, images=None):
     return (r.json()["choices"][0]["message"].get("content") or "").strip()
 
 
+class StoppedError(Exception):
+    """The owner stopped the task."""
+
+
 class QuotaError(Exception):
     pass
 
 
 async def agent_complete(agent, system, prompt, images=None):
     if agent.get("runtime") == "cli":  # the vendor's own CLI on this machine, on the owner's subscription (text only, no images)
-        res = await asyncio.to_thread(cli.run, agent["vendor"], agent.get("model"), system + "\n\n" + prompt)
+        res = await asyncio.to_thread(cli.run, agent["vendor"], agent.get("model"), system + "\n\n" + prompt, None, agent.get("_key"),
+                                    agent["id"] if agent.get("_key") else None)
         if not res["ok"]:
+            if res.get("stopped"):
+                raise StoppedError(res["error"])
             if res["limit_hit"]:
                 await cli_usage_apply(agent["vendor"], res)
                 raise QuotaError(res["error"])
@@ -291,6 +309,7 @@ async def tick():
     await restore_quotas()
     import loop as req_loop  # imported here: loop.py imports this module
     import graph
+    await reap_connector_jobs()
     await req_loop.tick()
     await graph.tick(db)  # rebuilds the map of projects whose files changed; never calls a model
     if len(running) >= MAX_PARALLEL:
@@ -343,9 +362,11 @@ async def tick():
             await db.agents.update_one({"id": agent["id"]}, {"$set": {"status": "idle", "current_task_id": None}})
             continue
         running.add(t["id"])
+        job = jobs[t["id"]] = asyncio.create_task(execute(t["id"], agent["id"], mode))
+        # stopped before execute's first line ran: nothing inside it can clean up, so do it here
+        job.add_done_callback(lambda j, tid=t["id"], aid=agent["id"], m=mode: j.cancelled() and tid in stopping and _keep(asyncio.create_task(_stopped_early(tid, aid, m))))
         verb = "reviewing" if mode == "review" else "picked up"
         await activity("assign", f"{agent['name']} {verb} \"{t['title']}\" — {reason}", agent["id"], t["project_id"])
-        asyncio.create_task(execute(t["id"], agent["id"], mode))
 
 
 async def ceo():
@@ -387,6 +408,13 @@ async def system_for(agent):
 
 MEM_PINNED, MEM_RELEVANT, MEM_CHARS = 8, 10, 400
 RECALL_RE = re.compile(r"^\s*RECALL:\s*(\S.*)$", re.M)  # a recall request on any line, not only the first
+VERDICT_RE = re.compile(r"^[\s>#*_`-]*VERDICT[\s*_`]*:[\s*_`]*(APPROVE|CHANGES)", re.I | re.M)  # at a line start, markdown allowed
+
+
+def verdict(out):
+    """'approve', 'changes', or None when the reviewer gave no explicit verdict (never read as approval)."""
+    m = VERDICT_RE.search(out or "")
+    return m.group(1).lower() if m else None
 
 
 async def relevant_memory(project_id, query):
@@ -487,6 +515,8 @@ async def execute(task_id, agent_id, mode):
     task = await db.tasks.find_one({"id": task_id}, {"_id": 0})
     agent = await db.agents.find_one({"id": agent_id}, {"_id": 0})
     project = await db.projects.find_one({"id": task["project_id"]}, {"_id": 0})
+    agent["_key"] = task_id  # lets stop_task end the CLI process
+    shutdown = False
     try:
         prompt = await build_prompt(task, project, mode, agent)
         system = await system_for(agent)
@@ -523,27 +553,121 @@ async def execute(task_id, agent_id, mode):
                 await record_usage(agent, est_tokens(system, prompt, out), agent.get("model"), "recall", project["id"])
                 raise RuntimeError("asked to recall twice instead of producing the deliverable")
         await record_usage(agent, est_tokens(system, prompt, out) + 1100 * len(images), agent.get("model"), mode, project["id"])
+        jobs.pop(task_id, None)  # the point of no return: from here on a Stop cannot undo finished work
         await finalize(task_id, agent_id, mode, out)
+    except StoppedError:
+        await requeue_stopped(task_id, mode)
+    except asyncio.CancelledError:
+        if task_id not in stopping:  # shutting down: recover() requeues it at the next start
+            shutdown = True
+            raise
+        await requeue_stopped(task_id, mode)
     except QuotaError as e:
         await db.tasks.update_one({"id": task_id}, {"$set": {"status": "review" if mode == "review" else "backlog", "assignee_id": None},
                                                      "$push": {"checkpoints": {"at": iso(), "kind": "handoff", "by": agent["name"], "text": str(e)[:300]}}})
         await cooldown(agent_id, "provider rate limit")
     except Exception as e:
         log.exception("task failed")
-        errors = sum(c["kind"] == "error" for c in task.get("checkpoints", [])) + 1
-        # in the requirement loop a task that keeps failing is given up on, so its round can end and the manager can react
-        back = "failed" if task.get("requirement_id") and errors >= 3 else "review" if mode == "review" else "backlog"
+        errors = errors_since_owner(task.get("checkpoints")) + 1
+        # a task that keeps failing is given up on instead of burning quota every few seconds (and its round can end)
+        back = "failed" if errors >= 3 else "review" if mode == "review" else "backlog"
         await db.tasks.update_one({"id": task_id}, {"$set": {"status": back, "assignee_id": None},
                                                      "$push": {"checkpoints": {"at": iso(), "kind": "error", "by": agent["name"], "text": str(e)[:300]}}})
-        await activity("error", f"{agent['name']} hit an error on \"{task['title']}\": {str(e)[:120]}", agent_id, project["id"])
+        await activity("error", f"{agent['name']} hit an error on \"{task['title']}\": {str(e)[:120]}"
+                       + (" Gave up after 3 errors: change the task and move it back to the backlog to retry." if back == "failed" else ""), agent_id, project["id"])
     finally:
-        if agent.get("runtime") != "connector":
-            await release(task_id, agent_id)
+        if agent.get("runtime") != "connector" and not shutdown:
+            await asyncio.shield(release(task_id, agent_id))  # a stop arriving right now must not leave the slot taken
+
+
+_background = set()
+
+
+def _keep(t):
+    """Holds a reference to a fire-and-forget task so it is not garbage-collected mid-way."""
+    _background.add(t)
+    t.add_done_callback(_background.discard)
+    return t
+
+
+async def requeue_stopped(task_id, mode):
+    # only while still running: a task that already finished, failed or moved on is left as it is
+    await db.connector_jobs.update_many({"task_id": task_id, "status": {"$in": ["queued", "running"]}}, {"$set": {"status": "cancelled", "finished_at": iso()}})
+    await db.tasks.update_one({"id": task_id, "status": {"$in": ["in_progress", "in_review"]}},
+                              {"$set": {"status": "review" if mode == "review" else "backlog", "assignee_id": None},
+                                                 "$push": {"checkpoints": {"at": iso(), "kind": "stopped", "by": "Owner",
+                                                                           "text": "Stopped by the owner. It went back to the queue."}}})
+
+
+async def _stopped_early(task_id, agent_id, mode):
+    await requeue_stopped(task_id, mode)
+    await release(task_id, agent_id)
+
+
+async def stop_task(task_id):
+    """Stops the agent working on a task: kills its CLI process (or cancels the model call, or the machine's job) and puts the
+    task back in the queue. Not an error: it does not count towards giving up on the task. False when nothing is running it."""
+    if task_id not in running:
+        return False
+    t = await db.tasks.find_one({"id": task_id}, {"_id": 0, "assignee_id": 1, "status": 1})
+    agent = await db.agents.find_one({"id": (t or {}).get("assignee_id")}, {"_id": 0, "id": 1, "runtime": 1}) or {}
+    if agent.get("runtime") == "connector":
+        stopping.add(task_id)
+        job = jobs.get(task_id)
+        if job and not job.done():
+            job.cancel()  # still preparing the job: it must not reach the machine
+        await requeue_stopped(task_id, "review" if t["status"] == "in_review" else "work")
+        await release(task_id, agent["id"])
+        return True
+    job = jobs.get(task_id)
+    if not job or job.done():
+        return False  # already finishing: its result is being saved
+    stopping.add(task_id)
+    await asyncio.to_thread(cli.stop, task_id)
+    job.cancel()
+    return True
+
+
+async def connector_job_live(job):
+    """True while a connector's result may still change the task: the job is still open and the task still waits on that agent."""
+    if job.get("status") not in ("queued", "running"):
+        return False
+    t = await db.tasks.find_one({"id": job["task_id"]}, {"_id": 0, "status": 1, "assignee_id": 1})
+    return bool(t) and t["status"] in ("in_progress", "in_review") and t.get("assignee_id") == job["agent_id"]
+
+
+async def reap_connector_jobs():
+    """A machine that went offline mid-job never reports back: free its task, agent and slot instead of holding them for ever."""
+    limit = iso(now() - timedelta(seconds=CONNECTOR_JOB_SECS))
+    stale = await db.connector_jobs.find({"$or": [{"status": "running", "picked_at": {"$lt": limit}},
+                                                  {"status": "queued", "created_at": {"$lt": limit}}]}, {"_id": 0}).to_list(100)
+    for job in stale:
+        if job["status"] == "queued":  # a busy machine runs one job at a time: wait while it still checks in
+            c = await db.connectors.find_one({"id": job["connector_id"]}, {"_id": 0, "last_seen": 1}) or {}
+            if c.get("last_seen") and c["last_seen"] >= limit:
+                continue
+        claimed = await db.connector_jobs.update_one({"id": job["id"], "status": job["status"]}, {"$set": {"status": "expired", "finished_at": iso()}})
+        if not claimed.modified_count:
+            continue
+        t = await db.tasks.find_one({"id": job["task_id"]}, {"_id": 0, "status": 1, "assignee_id": 1, "checkpoints": 1, "title": 1, "project_id": 1})
+        if t and t["status"] in ("in_progress", "in_review") and t.get("assignee_id") == job["agent_id"]:
+            errors = errors_since_owner(t.get("checkpoints")) + 1
+            back = "failed" if errors >= 3 else "review" if t["status"] == "in_review" else "backlog"
+            await db.tasks.update_one({"id": job["task_id"]}, {"$set": {"status": back, "assignee_id": None},
+                                                               "$push": {"checkpoints": {"at": iso(), "kind": "error", "by": "Orchestrator",
+                                                                                         "text": "Got no result from the machine (it may have gone offline). Back in the queue."}}})
+            await activity("error", f"No result from the machine for '{t['title']}'; it went back to the queue", job["agent_id"], t["project_id"])
+        await db.agents.update_one({"id": job["agent_id"], "status": "working", "current_task_id": job["task_id"]},
+                                   {"$set": {"status": "idle", "current_task_id": None}})
+        running.discard(job["task_id"])
 
 
 async def release(task_id, agent_id):
+    jobs.pop(task_id, None)
+    stopping.discard(task_id)
     running.discard(task_id)
-    await db.agents.update_one({"id": agent_id, "status": "working"}, {"$set": {"status": "idle", "current_task_id": None}})
+    # only if it is still on this task: by now it may have been given another one
+    await db.agents.update_one({"id": agent_id, "status": "working", "current_task_id": task_id}, {"$set": {"status": "idle", "current_task_id": None}})
 
 
 async def finalize(task_id, agent_id, mode, out):
@@ -597,7 +721,25 @@ async def finalize(task_id, agent_id, mode, out):
         await post_message(ch, "agent", agent_id, f"Finished **{task['title']}**.{tail}\n\n{out[:500]}{'…' if len(out) > 500 else ''}", {"task_id": task_id})
         await activity("complete", f"{agent['name']} completed \"{task['title']}\"", agent_id, pid)
     else:
-        approve = "VERDICT: CHANGES" not in out.upper() or task.get("review_rounds", 0) >= 2
+        v = verdict(out)
+        if v is None:  # no explicit verdict: ask for another review once, then the owner decides
+            note = {"at": iso(), "kind": "review", "by": agent["name"], "text": f"No verdict given, so this review does not count:\n{out[:800]}"}
+            if not task.get("verdict_misses"):
+                await db.tasks.update_one({"id": task_id}, {"$set": {"status": "review", "assignee_id": None, "verdict_misses": 1},
+                                                             "$push": {"checkpoints": note}})
+                await activity("review", f"{agent['name']}'s review of \"{task['title']}\" gave no verdict; asking for another review", agent_id, pid)
+            else:
+                q = f"Two reviews of \"{task['title']}\" gave no verdict (APPROVE or CHANGES). Check the work and decide."
+                await db.tasks.update_one({"id": task_id}, {"$set": {"status": "blocked", "verdict_misses": 0},
+                                                             "$push": {"checkpoints": {"$each": [note, {"at": iso(), "kind": "escalation", "by": "Orchestrator", "text": q}]}}})
+                await db.approvals.insert_one({"id": uid(), "type": "escalation", "reason": "no_verdict", "project_id": pid, "task_id": task_id,
+                                               "title": f"Review of \"{task['title'][:60]}\" needs your decision",
+                                               "detail": q + " Approve to accept the work as it is; decline (with a note) to send it back to its author.",
+                                               "requested_by": agent_id, "status": "pending", "created_at": iso()})
+                await activity("escalation", q, agent_id, pid)
+            return
+        approve = v == "approve" or task.get("review_rounds", 0) >= 2
+        await db.tasks.update_one({"id": task_id}, {"$set": {"verdict_misses": 0}})
         author = await db.agents.find_one({"id": task.get("author_id")}, {"_id": 0, "name": 1, "id": 1}) or {}
         note = {"at": iso(), "kind": "review", "by": agent["name"], "text": out[:1500]}
         await db.agents.update_one({"id": agent_id}, {"$inc": {"stats.reviews": 1}})
@@ -723,6 +865,21 @@ async def ceo_triage(task, agent, question, ch):
     return True
 
 
+async def resolve_no_verdict(task_id, approved, note=None):
+    """The owner decides a review that got no verdict: approve accepts the work, decline sends it back to its author."""
+    t = await db.tasks.find_one({"id": task_id}, {"_id": 0}) or {}
+    cp = {"at": iso(), "kind": "review", "by": "Owner", "text": f"Owner {'approved' if approved else 'asked for changes'}: {note or 'no notes'}"}
+    if approved:
+        await db.tasks.update_one({"id": task_id}, {"$set": {"status": "done", "completed_at": iso(), "assignee_id": t.get("author_id")},
+                                                    "$push": {"checkpoints": cp}})
+        if t.get("role") in REVIEWED_ROLES:
+            asyncio.create_task(open_pr(task_id, auto=True))
+        await check_stage(t["project_id"])
+    else:
+        await db.tasks.update_one({"id": task_id}, {"$set": {"status": "assigned", "assignee_id": t.get("author_id"), "assign_reason": "rework after owner review"},
+                                                    "$push": {"checkpoints": cp}, "$inc": {"review_rounds": 1}})
+
+
 async def check_stage(pid):
     p = await db.projects.find_one({"id": pid}, {"_id": 0})
     if p.get("mode") == "requirements":  # no stage gates: the requirement loop decides what happens next
@@ -789,14 +946,23 @@ async def create_task(pid, stage_key, title, description, role, priority=2, crea
     return doc
 
 
-async def loop():
+async def recover():
+    """At startup: work that was running when AgentOS stopped goes back to the queue, with a note saying why.
+    Jobs on connector machines keep running there and report back."""
     for t in await db.tasks.find({"status": {"$in": ["in_progress", "in_review"]}}, {"_id": 0}).to_list(500):
-        a = await db.agents.find_one({"id": t.get("assignee_id")}, {"_id": 0, "runtime": 1})
-        if a and a.get("runtime") == "connector":
-            running.add(t["id"])
+        a = await db.agents.find_one({"id": t.get("assignee_id")}, {"_id": 0, "runtime": 1, "name": 1})
+        if a and a.get("runtime") == "connector" and await db.connector_jobs.find_one(
+                {"task_id": t["id"], "status": {"$in": ["queued", "running"]}}, {"_id": 0, "id": 1}):
+            running.add(t["id"])  # still on the machine: it reports back, or the reaper frees it
             continue
-        await db.tasks.update_one({"id": t["id"]}, {"$set": {"status": "review" if t["status"] == "in_review" else "backlog", "assignee_id": None}})
+        await db.tasks.update_one({"id": t["id"]}, {"$set": {"status": "review" if t["status"] == "in_review" else "backlog", "assignee_id": None},
+                                                    "$push": {"checkpoints": {"at": iso(), "kind": "handoff", "by": "Orchestrator",
+                                                                              "text": f"AgentOS restarted while {(a or {}).get('name', 'an agent')} was working on this. It went back to the queue."}}})
     await db.agents.update_many({"status": "working", "runtime": {"$ne": "connector"}}, {"$set": {"status": "idle", "current_task_id": None}})
+
+
+async def loop():
+    await recover()
     while True:
         try:
             await tick()
