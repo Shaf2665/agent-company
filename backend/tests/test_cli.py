@@ -38,7 +38,8 @@ def test_antigravity_is_agy_only():
     import connector_agent
     assert catalog.VENDORS["antigravity"]["cli"] == "agy"
     assert cli.EXES["antigravity"] == ["agy"] and connector_agent.CLIS["antigravity"] == ["agy"]
-    assert connector_agent.command("antigravity", "/home/u/.local/bin/agy", "default", "hi") == ["/home/u/.local/bin/agy", "-p=hi"]
+    assert connector_agent.command("antigravity", "/home/u/.local/bin/agy", "default", "hi") == [
+        "/home/u/.local/bin/agy", "--settings", '{"useG1Credits": false}', "-p=hi"]
 
 
 def test_parse_claude_code():
@@ -100,7 +101,8 @@ def test_build_commands():
     assert cli.build("codex", "codex", "gpt-6-luna", "hi")[0][-3:] == ["-m", "gpt-6-luna", "-"]
     assert cli.build("copilot", "copilot", "default", "hi") == (["copilot", "--output-format", "json", "-s"], "hi")
     assert cli.build("antigravity", "agy", "m1", "hi") == (
-        ["agy", "--output-format", "stream-json", "--input-format", "stream-json", "--mode", "plan", "--model", "m1"],
+        ["agy", "--output-format", "stream-json", "--input-format", "stream-json", "--mode", "plan",
+         "--settings", '{"useG1Credits": false}', "--model", "m1"],
         '{"event": "user", "message": {"content": "hi"}}\n')
     assert cli.build("cursor", "cursor-agent", "auto", "hi") == (
         ["cursor-agent", "-p", "--mode", "ask", "--trust", "--output-format", "stream-json", "--model", "auto"], "hi")
@@ -260,3 +262,37 @@ def test_task_runs_reuse_one_emptied_folder_per_agent(monkeypatch, tmp_path):
     assert seen == [str(tmp_path / "runs" / "agent1")] * 2
     cli.run("codex", "default", "hi")  # chat and planning: the shared work folder, as before
     assert seen[-1] == str(tmp_path)
+
+
+def test_antigravity_never_spends_ai_credits():
+    argv, stdin = cli.build("antigravity", "agy", "default", "hi")
+    i = argv.index("--settings")
+    assert json.loads(argv[i + 1]) == {"useG1Credits": False}
+    assert json.loads(stdin)["message"]["content"] == "hi"
+    assert "antigravity" in cli.LIVE
+
+
+@pytest.mark.parametrize("err", ["RESOURCE_EXHAUSTED: quota", "Your AI credits balance is too low to continue.",
+                                 "You have exhausted your capacity on this model", "weekly quota reached"])
+def test_antigravity_limit_words(monkeypatch, err):
+    monkeypatch.setattr(cli.shutil, "which", lambda n, path=None: "exe")
+    monkeypatch.setattr(cli, "_exec", lambda *a, **k: (1, "", err))
+    assert cli.run("antigravity", "default", "hi")["limit_hit"] is True
+
+
+def test_unknown_credit_setting_is_reported_as_unconfirmed(monkeypatch):
+    monkeypatch.setattr(cli.shutil, "which", lambda n, path=None: "exe")
+    monkeypatch.setattr(cli, "_exec", lambda *a, **k: (1, "", 'Error: --settings: unknown setting "useG1Credits"'))
+    r = cli.run("antigravity", "default", "hi")
+    assert r["ok"] is False and r["credits_unconfirmed"] is True
+
+
+def test_connector_antigravity_never_spends_credits():
+    import connector_agent
+    argv = connector_agent.command("antigravity", "/u/agy", "default", "hi")
+    assert json.loads(argv[argv.index("--settings") + 1]) == {"useG1Credits": False}
+
+
+def test_non_cli_antigravity_agents_keep_a_token_plan():
+    import catalog
+    assert all(limit >= 50000 for limit, _ in catalog.VENDORS["antigravity"]["plans"].values())

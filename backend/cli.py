@@ -15,10 +15,11 @@ from datetime import datetime, timezone
 from catalog import VENDORS, CLI_DEFAULT_MODELS
 
 VENDORS_CLI = ("claude_code", "codex", "copilot", "antigravity", "cursor")
-LIVE = ("claude_code", "codex")  # these CLIs report their real limit windows
+LIVE = ("claude_code", "codex", "antigravity")  # real limit windows: in the run output, the session file, or agy's /usage
 EXES = {"claude_code": ["claude"], "codex": ["codex"], "copilot": ["copilot"],
         "antigravity": ["agy"], "cursor": ["cursor-agent"]}  # the read-only flags below are verified for these binaries only
-LIMIT_WORDS = ["usage limit", "rate limit", "limit reached", "hit your limit", "too many requests", "quota exceeded", "exceeded your"]
+LIMIT_WORDS = ["usage limit", "rate limit", "limit reached", "hit your limit", "too many requests", "quota exceeded", "exceeded your",
+               "resource_exhausted", "exhausted your capacity", "ai credits balance is too low", "weekly quota"]  # the last four: agy
 # Model names reach the command line, and npm .cmd shims on Windows run through cmd.exe: allow plain identifiers only.
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]*$")
 WINDOW_LABELS = {"five_hour": "5-hour", "seven_day": "Weekly", "seven_day_overage_included": "Weekly incl. overage"}
@@ -150,7 +151,10 @@ def build(vendor, exe, model, prompt):
     if vendor == "antigravity":
         # the documented stdin form (one NDJSON user event): no command-line length cap, nothing for cmd.exe to parse.
         # Never --disable-slash-commands here: agy then ignores --mode plan (it warns so), which would drop read-only.
-        return ([exe, "--output-format", "stream-json", "--input-format", "stream-json", "--mode", "plan"] + (["--model", m] if m else []),
+        # useG1Credits off for this session: AI credits are never spent. agy refuses unknown settings keys, so if this key
+        # ever stops existing the run fails instead of silently spending credits.
+        return ([exe, "--output-format", "stream-json", "--input-format", "stream-json", "--mode", "plan",
+                 "--settings", json.dumps({"useG1Credits": False})] + (["--model", m] if m else []),
                 json.dumps({"event": "user", "message": {"content": prompt}}) + "\n")
     if vendor == "cursor":
         return [exe, "-p", "--mode", "ask", "--trust", "--output-format", "stream-json"] + (["--model", m] if m else []), prompt
@@ -310,4 +314,6 @@ def run(vendor, model, prompt, timeout=None, key=None, folder=None):
         # only the CLI's own error text counts: raw JSON output is full of ids and numbers that look like "429"
         if any(w in (r["error"] + " " + err[-2000:]).lower() for w in LIMIT_WORDS):
             r["limit_hit"] = True
+        if vendor == "antigravity" and "unknown setting" in err.lower():  # agy no longer knows the credits-off key
+            r["credits_unconfirmed"] = True
     return r

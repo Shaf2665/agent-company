@@ -53,7 +53,7 @@ INDEXES = {
     "files": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("project_id", ASCENDING), ("folder", ASCENDING)], name="proj_folder")],
     "commits": [IndexModel([("project_id", ASCENDING), ("created_at", DESCENDING)], name="proj_time")],
     "providers": [IndexModel([("id", ASCENDING)], name="id", unique=True)],
-    "cli_usage": [IndexModel([("vendor", ASCENDING)], name="vendor", unique=True)],
+    "cli_usage": [IndexModel([("vendor", ASCENDING), ("account", ASCENDING), ("pool", ASCENDING)], name="pool", unique=True)],
     "requirements": [IndexModel([("id", ASCENDING)], name="id", unique=True), IndexModel([("project_id", ASCENDING), ("status", ASCENDING)], name="proj_status")],
 }
 
@@ -960,6 +960,15 @@ async def list_activity(limit: int = Query(80, le=300), project_id: Optional[str
     return await db.activity.find(q, P).sort("created_at", -1).limit(limit).to_list(limit)
 
 
+@api.post("/usage/refresh/antigravity")
+async def refresh_antigravity_usage():
+    """Reads Antigravity's real usage now (agy -p /usage: no turn, no quota spent)."""
+    snap = await engine.refresh_antigravity(force=True)
+    if snap is None:
+        raise HTTPException(503, "Antigravity usage is unavailable right now")
+    return {"pools": snap["pools"], "credits": snap.get("credits"), "fetched_at": snap["fetched_at"]}
+
+
 @api.get("/usage")
 async def usage():
     agents = await db.agents.find({}, P).to_list(200)
@@ -975,8 +984,13 @@ async def usage():
     by_model = await db.usage_events.aggregate([{"$group": {"_id": "$model", "t": {"$sum": "$tokens"}, "calls": {"$sum": 1}}}]).to_list(50)
     by_kind = await db.usage_events.aggregate([{"$group": {"_id": "$kind", "t": {"$sum": "$tokens"}}}]).to_list(20)
     vendors = {a["vendor"] for a in agents if a.get("runtime") == "cli"}
-    subs = [{**u, "label": VENDORS[u["vendor"]]["label"], "color": VENDORS[u["vendor"]]["color"]}
-            for u in await db.cli_usage.find({"vendor": {"$in": list(vendors)}}, P).to_list(20)]
+    subs = [{**u, "label": VENDORS[u["vendor"]]["label"], "color": VENDORS[u["vendor"]]["color"],
+             "stale": bool(u.get("fetched_at")) and (now() - parse(u["fetched_at"])).total_seconds() > engine.FRESH_SECS}
+            for u in await db.cli_usage.find({"vendor": {"$in": list(vendors)}}, P).sort([("vendor", 1), ("pool", 1)]).to_list(50)]
+    if "antigravity" in vendors and not any(s["vendor"] == "antigravity" for s in subs):  # never read yet: say so, with a Refresh
+        v = VENDORS["antigravity"]
+        subs.append({"vendor": "antigravity", "pool": None, "account": "unknown", "windows": [], "source": "live", "unit": "%",
+                     "error": "unavailable", "label": v["label"], "color": v["color"], "stale": False})
     return {"agents": agents, "subscriptions": subs, "series": series, "by_model": [{"model": r["_id"], "tokens": r["t"], "calls": r["calls"]} for r in by_model],
             "by_kind": [{"kind": r["_id"], "tokens": r["t"]} for r in by_kind]}
 

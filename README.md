@@ -83,7 +83,7 @@ For a domain or IP, also allow ports 80 and 443 in your VPS provider's firewall.
 | **Onboarding** | A three-step wizard: company name, your CEO (name, coding agent, model, with a live connection test), and an optional first project. |
 | **Subscription CLIs** | Agents run through the coding agent installed on this machine, in a read-only mode, on your own subscription. Supported: Claude Code, Codex, GitHub Copilot CLI, Google Antigravity (`agy`), Cursor. |
 | **Agent accounts** | Usage → Agent accounts shows which coding agents are signed in. **Sign in** opens a terminal in the dashboard that runs the agent's own sign-in on the AgentOS machine, so you can sign in from any device, also on a VPS. |
-| **Usage & limits** | Claude Code and Codex report their real limit windows and reset times. Copilot requests are counted against your plan. Antigravity and Cursor show an estimate. An agent that reaches a real limit rests until it resets and its work moves to a teammate. |
+| **Usage & limits** | Claude Code and Codex report their real limit windows and reset times. Antigravity's real 5-hour and weekly windows are read per model pool (Gemini, and Claude + GPT) from its own usage answer, without spending a request; AI credits are shown separately and never spent. Copilot requests are counted against your plan. Cursor shows an estimate. Quotas are tracked per vendor, signed-in account and pool: only the agents on a pool that ran out pause, and they come back only after a fresh check shows quota left. An agent that reaches a real limit rests until it resets and its work moves to a teammate. |
 | **Memory** | No limit, searchable by meaning and keyword. Each agent gets the pinned memories plus the ones most relevant to its task, leaves a one-line record of every finished task, and can recall older work from any project. |
 | **About me** | Paste what ChatGPT or Claude remembers about you. Only your CEO sees it. |
 | **Project map** | Every project gets a knowledge graph of its code and documents (built with Graphify), rebuilt automatically when files change, at no model cost. Agents get the map plus the files their task needs. |
@@ -234,8 +234,8 @@ docs/superpowers/     design documents and build plans for each feature
 
 ```bash
 cd backend
-python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py tests/test_verdict.py -n 0   # nothing else needed
-MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py tests/test_groundwork.py -n 0
+python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py tests/test_verdict.py tests/test_usage_probe.py -n 0   # nothing else needed
+MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py tests/test_groundwork.py tests/test_pools.py -n 0
 ```
 
 `tests/test_cli_api.py`, `test_memory_api.py` and `test_loop_api.py` run against a live backend, **reset the workspace** and spend a few small Codex requests; see [`guide.md`](./guide.md) section 9. `tests/test_agentos_api.py` is the original regression suite for the staged flow and needs an Emergent key.
@@ -266,6 +266,7 @@ MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_memory.py tests/
 | Remote access: the browser shows a certificate error, or nothing loads | The domain must point at this server (DNS A record) and ports 80 and 443 must be open, also in your VPS provider's firewall. Details are in `~/.agentos/logs/caddy.log` |
 | Remote access through your own proxy: **Sign in** says AgentOS refused the connection | The proxy must pass websockets on: forward the `Upgrade` and `Connection` headers (nginx: `proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade";`) |
 | "Requests from other sites are refused" without a password | Only the dashboard itself may call the API. If you serve your own front end from another address, list it in `CORS_ORIGINS` in `backend/.env` (for example `CORS_ORIGINS="http://localhost:5000"`); `*` no longer opens the API to every site |
+| Antigravity usage says "unavailable" | AgentOS reads it with `agy -p /usage` every 5 minutes. Check that `agy` is signed in (Usage → Agent accounts) and that `agy -p /usage` works in a terminal (in Git Bash, prefix it with `MSYS_NO_PATHCONV=1`) |
 | Forgot the password | Run `agentos password` on the server |
 | Signing in keeps returning to the sign-in page | The sign-in cookie needs HTTPS. Open the `https://` address that `agentos status` shows (in `proxy` mode, serve your proxy over HTTPS) |
 | Tailscale: "serve" fails or mentions HTTPS | Enable HTTPS certificates for your tailnet with the link Tailscale prints, then run `agentos remote on` again. Connector machines must join the same tailnet |

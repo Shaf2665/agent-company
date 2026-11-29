@@ -1,4 +1,5 @@
 import os
+import time
 import re
 import json
 import uuid
@@ -10,6 +11,7 @@ from catalog import MODELS, ROLES, REVIEWED_ROLES, VENDORS, stages_for
 import storage
 import github
 import cli
+import usage_probe
 import memory
 
 log = logging.getLogger("agentos.engine")
@@ -21,6 +23,13 @@ db = None
 running: set = set()
 jobs: dict = {}  # task id -> the asyncio task running it, so the owner can stop it (removed once finalize starts)
 stopping: set = set()  # task ids the owner stopped; any other cancellation is a shutdown
+FRESH_SECS = 900  # provider usage older than this is shown "as of" and never pauses or restores anyone
+PROBE_EVERY = 300  # seconds between Antigravity usage reads while Antigravity agents exist (no request is spent)
+_agy = None  # the last Antigravity usage snapshot (usage_probe.antigravity)
+_agy_at = 0.0
+_agy_lock = asyncio.Lock()
+_agy_fail_at = 0.0
+_probe_due = 0.0
 
 
 def errors_since_owner(checkpoints):
@@ -115,8 +124,11 @@ async def agent_complete(agent, system, prompt, images=None):
         if not res["ok"]:
             if res.get("stopped"):
                 raise StoppedError(res["error"])
+            if res.get("credits_unconfirmed"):  # refuse rather than risk spending AI credits; another agent takes the task
+                raise QuotaError("Antigravity could not confirm that AI credits are off for this run, so it was not started. "
+                                 "The task goes to another agent; update agy or check its settings.")
             if res["limit_hit"]:
-                await cli_usage_apply(agent["vendor"], res)
+                await cli_usage_apply(agent["vendor"], res, agent=agent)
                 raise QuotaError(res["error"])
             raise RuntimeError(res["error"])
         agent["_cli"] = res  # real usage, picked up by record_usage
@@ -169,7 +181,7 @@ async def record_usage(agent, tokens, model, kind, project_id=None):
     if agent.get("runtime") == "cli":  # subscription CLI: the quota is the vendor's, shared by every agent on it
         await db.agents.update_one({"id": agent["id"]}, {"$inc": {"stats.tokens": tokens}})
         if res:
-            await cli_usage_apply(agent["vendor"], {**res, "tokens": tokens})
+            await cli_usage_apply(agent["vendor"], {**res, "tokens": tokens}, agent=agent)
         return
     upd = await db.agents.find_one_and_update({"id": agent["id"]}, {"$inc": {"quota_used": tokens, "stats.tokens": tokens}},
                                               return_document=True, projection={"_id": 0})
@@ -180,15 +192,38 @@ async def record_usage(agent, tokens, model, kind, project_id=None):
 _usage_lock = asyncio.Lock()  # the app is one process; this keeps concurrent tasks from losing each other's counts
 
 
-async def cli_usage_apply(vendor, res, plan=None):
-    """One usage record per subscription (vendor), mirrored onto every cli agent of that vendor so quota logic stays per agent."""
+async def cli_usage_apply(vendor, res, plan=None, agent=None):
+    """One usage record per subscription pool (vendor, signed-in account, pool), mirrored onto that pool's cli agents.
+    Antigravity's records come from its own /usage answer (refresh_antigravity), never from counting."""
+    if vendor == "antigravity":
+        return await _antigravity_result(res, agent)
     async with _usage_lock:
         return await _cli_usage_apply(vendor, res, plan)
 
 
+async def _account(vendor):
+    """The signed-in account. A failed check reuses the last known one rather than splitting one subscription in two;
+    a different account signed in means the old numbers no longer apply."""
+    acct = await asyncio.to_thread(usage_probe.account, vendor)
+    if acct == "unknown":
+        last = await db.cli_usage.find_one({"vendor": vendor, "account": {"$nin": ["unknown", None]}}, {"_id": 0, "account": 1},
+                                           sort=[("updated_at", -1)])
+        return (last or {}).get("account", "unknown")
+    # records made before the account was known (migrated ones) become this account's, keeping their numbers
+    for u in await db.cli_usage.find({"vendor": vendor, "account": {"$in": ["unknown", None]}}, {"_id": 0, "pool": 1}).to_list(20):
+        if await db.cli_usage.find_one({"vendor": vendor, "account": acct, "pool": u.get("pool")}, {"_id": 0, "pool": 1}):
+            await db.cli_usage.delete_one({"vendor": vendor, "account": {"$in": ["unknown", None]}, "pool": u.get("pool")})
+        else:
+            await db.cli_usage.update_one({"vendor": vendor, "account": {"$in": ["unknown", None]}, "pool": u.get("pool")}, {"$set": {"account": acct}})
+    await db.cli_usage.delete_many({"vendor": vendor, "account": {"$ne": acct}})  # a different account signed in: its numbers no longer apply
+    return acct
+
+
 async def _cli_usage_apply(vendor, res, plan):
     v = VENDORS[vendor]
-    doc = await db.cli_usage.find_one({"vendor": vendor}, {"_id": 0})
+    account = await _account(vendor)
+    key = {"vendor": vendor, "account": account, "pool": "all"}
+    doc = await db.cli_usage.find_one(key, {"_id": 0})
     live = vendor in cli.LIVE
     if not doc or (plan and not live and plan in v["plans"] and plan != doc.get("plan")):
         if live:
@@ -210,10 +245,11 @@ async def _cli_usage_apply(vendor, res, plan):
         doc.update(used=0, windows=[], reset_at=iso(now() + timedelta(hours=doc["window_hours"])))
     if not live:
         doc["used"] += (res.get("requests") if doc["unit"] == "requests" else res.get("tokens")) or 0
-    doc["updated_at"] = iso()
-    await db.cli_usage.update_one({"vendor": vendor}, {"$set": doc}, upsert=True)
+    doc.update(key, updated_at=iso())
+    await db.cli_usage.update_one(key, {"$set": doc}, upsert=True)
     q = {"runtime": "cli", "vendor": vendor}
-    await db.agents.update_many(q, {"$set": {"quota_used": doc["used"], "quota_limit": doc["limit"], "quota_unit": doc["unit"],
+    await db.agents.update_many(q, {"$set": {"pool": "all", "account": account,
+                                             "quota_used": doc["used"], "quota_limit": doc["limit"], "quota_unit": doc["unit"],
                                              "reset_at": doc["reset_at"], "window_hours": doc["window_hours"],
                                              "windows": doc["windows"], "plan": doc["plan"],
                                              "quota_soft": doc["source"] == "estimate"}})
@@ -224,6 +260,123 @@ async def _cli_usage_apply(vendor, res, plan):
         for a in await db.agents.find({**q, "status": {"$ne": "cooldown"}}, {"_id": 0, "id": 1}).to_list(200):
             await cooldown(a["id"], "subscription limit reached")
     return doc
+
+
+async def _antigravity_result(res, agent):
+    """After an Antigravity run: read its usage again (no request is spent). A limit error the provider's numbers do not
+    explain (the agent has no known pool, or its pool is not exhausted) pauses only that agent, briefly."""
+    if res.get("limit_hit"):
+        await refresh_antigravity(force=True)
+        a = await db.agents.find_one({"id": agent["id"]}, {"_id": 0, "id": 1, "status": 1}) if agent else None
+        if a and a["status"] != "cooldown":
+            await db.agents.update_one({"id": a["id"]}, {"$set": {"reset_at": iso(now() + timedelta(minutes=5))}})
+            await cooldown(a["id"], "Antigravity reported a usage limit")
+    else:  # after a run, a hire or an edit: read it again so numbers and pools are current (a fresh read is reused for 60 s)
+        _keep(asyncio.create_task(refresh_antigravity(force=bool(res.get("tokens")))))
+
+
+async def refresh_antigravity(force=False):
+    """Reads Antigravity's real usage (agy -p /usage, no turn) and applies it. None when it cannot be read: the records keep
+    their last values, marked unavailable, and nothing is paused or restored on them."""
+    global _agy, _agy_at, _agy_fail_at
+    async with _agy_lock:
+        age = time.time() - _agy_at
+        if _agy and (age < 30 or (not force and age < 60)):  # a read this recent is reused, but still applied (a hire, an edit)
+            async with _usage_lock:
+                await apply_antigravity(_agy)
+            return _agy
+        if time.time() - _agy_fail_at < 60:  # a failed read is not retried at once (restores and runs all ask for one)
+            return None
+        snap = await asyncio.to_thread(usage_probe.antigravity)
+        if snap is None:
+            _agy, _agy_at, _agy_fail_at = None, 0.0, time.time()
+            await db.cli_usage.update_many({"vendor": "antigravity"}, {"$set": {"error": "unavailable"}})
+            if usage_probe.disabled_reason() and not await db.activity.find_one({"kind": "usage_probe_off"}, {"_id": 0, "id": 1}):
+                await activity("usage_probe_off", usage_probe.disabled_reason())
+            return None
+        _agy, _agy_at, _agy_fail_at = snap, time.time(), 0.0
+        async with _usage_lock:
+            await apply_antigravity(snap)
+        return snap
+
+
+def _exhausted(windows):
+    return [w for w in windows or [] if (w.get("used_pct") or 0) >= 100]
+
+
+def _latest_reset(windows, fallback_hours=5):
+    resets = [w["resets_at"] for w in windows if w.get("resets_at")]
+    return max(resets, key=parse) if resets else iso(now() + timedelta(hours=fallback_hours))
+
+
+async def apply_antigravity(snap):
+    account = await _account("antigravity")
+    fresh = (now() - parse(snap["fetched_at"])).total_seconds() < FRESH_SECS
+    docs = {}
+    for p in snap["pools"]:
+        ws = p["windows"]
+        resets = [w["resets_at"] for w in ws if w.get("resets_at")]
+        doc = {"vendor": "antigravity", "account": account, "pool": p["pool"], "pool_label": p["label"], "models": p["models"],
+               "windows": ws, "used": max((w["used_pct"] for w in ws), default=0), "limit": 100, "unit": "%", "plan": "Subscription",
+               "source": "live", "window_hours": 5, "reset_at": min(resets, key=parse) if resets else iso(now() + timedelta(hours=5)),
+               "fetched_at": snap["fetched_at"], "credits": snap.get("credits"), "error": None, "updated_at": iso()}
+        await db.cli_usage.update_one({"vendor": "antigravity", "account": account, "pool": p["pool"]}, {"$set": doc}, upsert=True)
+        docs[p["pool"]] = doc
+    await db.cli_usage.delete_many({"vendor": "antigravity", "$or": [{"pool": {"$nin": list(docs)}}, {"account": {"$ne": account}}]})
+    for a in await db.agents.find({"runtime": "cli", "vendor": "antigravity"}, {"_id": 0}).to_list(200):
+        pool = usage_probe.pool_for_model(a.get("model"), snap["pools"], snap.get("labels") or {}, snap.get("default_model"))
+        partial = not snap.get("labels") or (a.get("model") in (None, "", "default") and not snap.get("default_model"))
+        if pool is None and partial and a.get("pool") in docs:
+            pool = a["pool"]  # this read lacked the model list or the default model: keep the pool we knew, never drop to none
+        d = docs.get(pool)
+        if not d:  # the provider does not say which pool this model draws from: no numbers, never another pool's
+            await db.agents.update_one({"id": a["id"]}, {"$set": {"pool": None, "account": account, "windows": [], "quota_used": 0,
+                                                                  "quota_limit": 100, "quota_unit": "%", "quota_soft": True, "plan": "Subscription"}})
+            continue
+        upd = {"pool": pool, "account": account, "windows": d["windows"], "quota_used": d["used"], "quota_limit": 100,
+               "quota_unit": "%", "plan": "Subscription", "quota_soft": False, "window_hours": 5}
+        if a["status"] != "cooldown":
+            upd["reset_at"] = d["reset_at"]
+        out = _exhausted(d["windows"])
+        if fresh and out and a["status"] != "cooldown":
+            upd["reset_at"] = _latest_reset(out)
+        await db.agents.update_one({"id": a["id"]}, {"$set": upd})
+        if fresh and out and a["status"] != "cooldown":
+            await cooldown(a["id"], f"{d['pool_label'] or pool} limit reached")
+
+
+async def migrate_usage():
+    """Usage records from before pools: Antigravity's estimate goes (its real numbers replace it), the rest become pool "all"."""
+    if "vendor" in await db.cli_usage.index_information():  # one record per vendor: pools need one per (vendor, account, pool)
+        await db.cli_usage.drop_index("vendor")
+    await db.cli_usage.delete_many({"vendor": "antigravity", "pool": {"$exists": False}})
+    await db.cli_usage.update_many({"pool": {"$exists": False}}, {"$set": {"pool": "all", "account": "unknown"}})
+    # Antigravity agents drop the old token estimate until the first real read places them in a pool
+    await db.agents.update_many({"runtime": "cli", "vendor": "antigravity", "pool": {"$exists": False}},
+                                {"$set": {"pool": None, "windows": [], "quota_used": 0, "quota_limit": 100, "quota_unit": "%",
+                                          "plan": "Subscription", "quota_soft": True}})
+
+
+async def _still_limited(a):
+    """(True, until, why) while any window that applies to this agent is still used up, judged on fresh provider data."""
+    if a["vendor"] == "antigravity":
+        if await refresh_antigravity() is None:
+            return True, iso(now() + timedelta(minutes=5)), "Antigravity usage unavailable; checking again shortly"
+        a = await db.agents.find_one({"id": a["id"]}, {"_id": 0}) or a
+        if not a.get("pool"):
+            return False, None, None  # no pool to check: its next task attempt tells
+        doc = await db.cli_usage.find_one({"vendor": "antigravity", "pool": a["pool"]}, {"_id": 0}) or {}
+    elif a["vendor"] in ("claude_code", "codex"):
+        # no zero-cost check exists: wait until every window it last reported as used up has passed its reset time
+        doc = await db.cli_usage.find_one({"vendor": a["vendor"], "pool": "all"}, {"_id": 0}, sort=[("updated_at", -1)]) or {}
+        doc = {**doc, "windows": [w for w in doc.get("windows") or [] if w.get("resets_at") and parse(w["resets_at"]) > now()]}
+    else:
+        return False, None, None
+    out = _exhausted(doc.get("windows"))
+    if not out:
+        return False, None, None
+    until = max(parse(_latest_reset(out)), now() + timedelta(minutes=5))  # a reset already past but still at 0: check again later
+    return True, iso(until), f"{doc.get('pool_label') or 'Subscription'} limit still reached"
 
 
 async def cooldown(agent_id, reason):
@@ -257,6 +410,20 @@ async def handoff_tasks(agent):
 
 async def restore_quotas():
     for a in await db.agents.find({"reset_at": {"$lte": iso()}}, {"_id": 0}).to_list(200):
+        if a.get("runtime") == "cli":  # its numbers come from the provider, never from a clock
+            if a["status"] != "cooldown":
+                continue
+            limited, until, why = await _still_limited(a)
+            if limited:
+                await db.agents.update_one({"id": a["id"]}, {"$set": {"reset_at": until, "cooldown_reason": why}})
+                continue
+            await db.agents.update_one({"id": a["id"]}, {"$set": {"status": "idle", "cooldown_reason": None,
+                                                                  "reset_at": iso(now() + timedelta(hours=a.get("window_hours") or 5))}})
+            if a["vendor"] != "antigravity":  # roll its record over and mirror it, or the scheduler still sees 100%
+                async with _usage_lock:
+                    await _cli_usage_apply(a["vendor"], {}, None)
+            await activity("restore", f"{a['name']} has quota again (checked with the provider) — back to work.", a["id"])
+            continue
         await db.agents.update_one({"id": a["id"]}, {"$set": {
             "quota_used": 0, "reset_at": iso(now() + timedelta(hours=a["window_hours"])),
             "status": "idle" if a["status"] == "cooldown" else a["status"], "cooldown_reason": None}})
@@ -306,6 +473,11 @@ async def choose_agent(role, exclude=(), need_idle=True, team=None):
 
 
 async def tick():
+    global _probe_due
+    if time.time() >= _probe_due:
+        _probe_due = time.time() + PROBE_EVERY
+        if await db.agents.find_one({"runtime": "cli", "vendor": "antigravity"}, {"_id": 0, "id": 1}):
+            _keep(asyncio.create_task(refresh_antigravity(force=True)))
     await restore_quotas()
     import loop as req_loop  # imported here: loop.py imports this module
     import graph
@@ -949,6 +1121,10 @@ async def create_task(pid, stage_key, title, description, role, priority=2, crea
 async def recover():
     """At startup: work that was running when AgentOS stopped goes back to the queue, with a note saying why.
     Jobs on connector machines keep running there and report back."""
+    try:
+        await migrate_usage()
+    except Exception:  # never let a migration problem stop the scheduler
+        log.exception("usage migration failed")
     for t in await db.tasks.find({"status": {"$in": ["in_progress", "in_review"]}}, {"_id": 0}).to_list(500):
         a = await db.agents.find_one({"id": t.get("assignee_id")}, {"_id": 0, "runtime": 1, "name": 1})
         if a and a.get("runtime") == "connector" and await db.connector_jobs.find_one(

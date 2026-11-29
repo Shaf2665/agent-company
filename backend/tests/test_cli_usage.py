@@ -88,5 +88,7 @@ async def scenario():
     await client.drop_database(DB)
 
 
-def test_cli_usage_rules():
+def test_cli_usage_rules(monkeypatch):
+    import usage_probe
+    monkeypatch.setattr(usage_probe, "account", lambda v: "unknown")  # no real CLI is asked who is signed in
     asyncio.run(scenario())
