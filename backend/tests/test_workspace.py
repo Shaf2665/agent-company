@@ -1,0 +1,159 @@
+# A real git repository per project, a worktree per task, checkpoint commits, the guard check and the CLI environment.
+# Uses temporary git repositories; no database. Run: python -m pytest tests/test_workspace.py -n 0
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import workspace as ws
+
+pytestmark = pytest.mark.skipif(not shutil.which("git"), reason="needs git")
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+@pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    root = tmp_path / "projects dir"  # a space, like C:\Users\Mohammed Shafiq
+    monkeypatch.setenv("AGENTOS_PROJECTS_DIR", str(root))
+    return root
+
+
+def origin_repo(tmp_path):
+    src = tmp_path / "owner repo"
+    src.mkdir()
+    git(src, "init", "-b", "main")
+    (src / "README.md").write_text("hello\n")
+    git(src, "add", "-A")
+    git(src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "init")
+    return src
+
+
+def test_new_repo_from_seed_files(home):
+    r = ws.ensure_repo("p1", "new", seed={"index.html": "<h1>hi</h1>\n", "css/app.css": "body{}\n"})
+    assert r["base_branch"] == "main" and Path(r["repo_path"]) == Path(ws.repo_path("p1"))
+    assert git(r["repo_path"], "rev-list", "--count", "HEAD") == "1"
+    assert (Path(r["repo_path"]) / "css" / "app.css").read_text() == "body{}\n"
+    assert ws.ensure_repo("p1", "new")["base_branch"] == "main"  # already there: reused
+
+
+def test_clone_from_a_local_folder(tmp_path):
+    src = origin_repo(tmp_path)
+    r = ws.ensure_repo("p1", "local", origin=str(src))
+    assert (Path(r["repo_path"]) / "README.md").exists() and r["base_branch"] == "main"
+    assert Path(git(r["repo_path"], "remote", "get-url", "origin")).resolve() == src.resolve()
+
+
+def test_local_source_must_be_a_git_repo(tmp_path):
+    (tmp_path / "plain").mkdir()
+    with pytest.raises(ws.WorkspaceError):
+        ws.ensure_repo("p1", "local", origin=str(tmp_path / "plain"))
+
+
+def test_github_token_only_in_environment(monkeypatch):
+    seen = []
+
+    def fake_git(args, cwd=None, env=None, timeout=600):
+        seen.append((args, env or {}))
+        if args[0] == "clone":
+            os.makedirs(args[-1], exist_ok=True)
+            subprocess.run(["git", "init", "-b", "main", args[-1]], capture_output=True)
+        return ""
+    monkeypatch.setattr(ws, "_git", fake_git)
+    ws.ensure_repo("p1", "github", origin="https://github.com/acme/site", token="ghp_SECRET123")
+    clone_args, clone_env = next(s for s in seen if s[0][0] == "clone")
+    assert "ghp_SECRET123" not in " ".join(clone_args) and "https://github.com/acme/site.git" in clone_args
+    assert clone_env.get("GIT_CONFIG_KEY_0") == "http.https://github.com/.extraheader"
+    assert "ghp_SECRET123" not in clone_env.get("GIT_CONFIG_VALUE_0", "")  # base64, never the raw token
+    assert all("ghp_SECRET123" not in " ".join(a) for a, _ in seen)
+
+
+def test_failed_clone_never_shows_the_token(monkeypatch):
+    def failing(args, cwd=None, env=None, timeout=600):
+        raise ws.WorkspaceError("fatal: could not read from https://x-access-token:ghp_SECRET123@github.com/acme/site.git")
+    monkeypatch.setattr(ws, "_git", failing)
+    with pytest.raises(ws.WorkspaceError) as e:
+        ws.ensure_repo("p1", "github", origin="https://github.com/acme/site", token="ghp_SECRET123")
+    assert "ghp_SECRET123" not in str(e.value)
+
+
+def test_worktree_created_reused_and_repaired(tmp_path):
+    ws.ensure_repo("p1", "new", seed={"a.txt": "a\n"})
+    br = ws.branch_name("Linus", "Add the login page", "t1abcdef")
+    assert br == "agentos/linus/add-the-login-page-t1abcd"
+    wt = ws.ensure_worktree("p1", "t1abcdef", br, "main")
+    assert git(wt, "branch", "--show-current") == br and (Path(wt) / "a.txt").exists()
+    assert ws.ensure_worktree("p1", "t1abcdef", br, "main") == wt
+    shutil.rmtree(wt)  # deleted by hand
+    wt2 = ws.ensure_worktree("p1", "t1abcdef", br, "main")
+    assert wt2 == wt and git(wt2, "branch", "--show-current") == br
+
+
+@pytest.mark.parametrize("bad", ["../x.txt", "/etc/x", "C:/x.txt", "c:\\x.txt", ".git/config", "a/../../x", "", "   "])
+def test_unsafe_paths_are_refused(bad):
+    assert ws.safe_rel(bad) is None
+
+
+def test_write_checkpoint_undo_and_diff(tmp_path):
+    ws.ensure_repo("p1", "new", seed={"a.txt": "a\n"})
+    wt = ws.ensure_worktree("p1", "t1", "agentos/x/t1", "main")
+    assert ws.write_files(wt, {"src/app.py": "print(1)\n", "../escape.txt": "no", ".git/hooks/x": "no"}) == ["src/app.py"]
+    assert not (tmp_path / "escape.txt").exists()
+    first = ws.checkpoint(wt, "Linus", "Linus: login (run 1)")
+    assert first and ws.checkpoint(wt, "Linus", "nothing changed") is None
+    ws.write_files(wt, {"src/app.py": "print(2)\n"})
+    second = ws.checkpoint(wt, "Linus", "Linus: login (run 2)")
+    assert [d["path"] for d in ws.diff_stat(wt, "main")] == ["src/app.py"]
+    assert ws.undo_last(wt, "main") == first and (Path(wt) / "src" / "app.py").read_text() == "print(1)\n"
+    assert ws.undo_last(wt, "main") is not None  # back to the base
+    assert ws.undo_last(wt, "main") is None  # never below the base
+    assert second != first
+
+
+def test_guard_flags_agent_config_and_git_internals():
+    ws.ensure_repo("p1", "new", seed={"a.txt": "a\n"})
+    wt = ws.ensure_worktree("p1", "t1", "agentos/x/t1", "main")
+    before = ws.main_repo_hashes("p1")
+    ws.write_files(wt, {".claude/settings.json": "{}", "src/ok.py": "x = 1\n", ".github/workflows/ci.yml": "on: push\n"})
+    ws.checkpoint(wt, "Linus", "run 1")
+    with open(Path(ws.repo_path("p1")) / ".git" / "config", "a", encoding="utf-8") as f:
+        f.write("\n[core]\n\thooksPath = /tmp/evil\n")
+    flags = ws.guard(wt, "main", before, "p1")
+    assert ".claude/settings.json" in flags and ".github/workflows/ci.yml" in flags and ".git/config" in flags
+    assert "src/ok.py" not in flags
+
+
+def test_run_env_keeps_only_what_a_cli_needs(monkeypatch):
+    for k in ("GITHUB_TOKEN", "MONGO_URL", "EMERGENT_LLM_KEY", "OPENAI_API_KEY", "GIT_CONFIG_VALUE_0"):
+        monkeypatch.setenv(k, "secret")
+    env = ws.run_env({"NO_OPEN_BROWSER": "1"})
+    assert "PATH" in env and env["NO_OPEN_BROWSER"] == "1"
+    for k in ("GITHUB_TOKEN", "MONGO_URL", "EMERGENT_LLM_KEY", "OPENAI_API_KEY", "GIT_CONFIG_VALUE_0"):
+        assert k not in env
+
+
+def test_remove_worktree(tmp_path):
+    ws.ensure_repo("p1", "new", seed={"a.txt": "a\n"})
+    wt = ws.ensure_worktree("p1", "t1", "agentos/x/t1", "main")
+    ws.remove_worktree("p1", "t1")
+    assert not os.path.exists(wt) and "agentos/x/t1" in git(ws.repo_path("p1"), "branch", "--list", "agentos/x/t1")
+
+
+def test_no_repository_hook_runs_when_agentos_commits(tmp_path):
+    ws.ensure_repo("p1", "new", seed={"a.txt": "a
+"})
+    marker = tmp_path / "hook-ran.txt"
+    hook = Path(ws.repo_path("p1")) / ".git" / "hooks" / "post-commit"
+    hook.write_text(f"#!/bin/sh
+echo ran > '{marker.as_posix()}'
+")
+    hook.chmod(0o755)
+    wt = ws.ensure_worktree("p1", "t1", "agentos/x/t1", "main")
+    ws.write_files(wt, {"b.txt": "b
+"})
+    assert ws.checkpoint(wt, "Linus", "run 1")
+    assert not marker.exists()
