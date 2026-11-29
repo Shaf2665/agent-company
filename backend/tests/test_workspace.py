@@ -153,3 +153,68 @@ def test_no_repository_hook_runs_when_agentos_commits(tmp_path):
     ws.write_files(wt, {"b.txt": "b\n"})
     assert ws.checkpoint(wt, "Linus", "run 1")
     assert not marker.exists()
+
+
+# ---------- prepare: dependencies without running project code ----------
+@pytest.mark.parametrize("lockfile,first", [("package-lock.json", ["npm", "ci", "--ignore-scripts"]),
+                                            ("pnpm-lock.yaml", ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"]),
+                                            ("yarn.lock", ["yarn", "install", "--frozen-lockfile", "--ignore-scripts"])])
+def test_prepare_plan_never_runs_install_scripts(tmp_path, lockfile, first):
+    (tmp_path / lockfile).write_text("{}")
+    steps = ws.prepare_plan(str(tmp_path))
+    assert steps and steps[0][:len(first)] == first
+
+
+def test_prepare_plan_for_python_is_binary_only(tmp_path):
+    (tmp_path / "requirements.txt").write_text("requests\n")
+    steps = ws.prepare_plan(str(tmp_path))
+    assert steps[0][-3:] == ["-m", "venv", ".venv"] and "--only-binary=:all:" in steps[1]
+
+
+def test_prepare_plan_without_a_lockfile(tmp_path):
+    assert ws.prepare_plan(str(tmp_path)) == []
+    assert ws.prepare(str(tmp_path)) == {"ran": False, "ok": True, "command": None, "note": "Nothing to prepare"}
+
+
+def test_wrap_uses_bubblewrap_on_linux(monkeypatch, tmp_path):
+    monkeypatch.setattr(ws.sys, "platform", "linux")
+    monkeypatch.setattr(ws.shutil, "which", lambda n: "/usr/bin/bwrap" if n == "bwrap" else None)
+    argv, note = ws._wrap(["npm", "ci"], str(tmp_path))
+    assert argv[0] == "/usr/bin/bwrap" and "--share-net" in argv and argv[-2:] == ["npm", "ci"]
+    i = argv.index("--bind")
+    assert argv[i + 1] == str(tmp_path) and "--ro-bind" in argv and "sandbox" in note
+
+
+def test_wrap_uses_sandbox_exec_on_macos(monkeypatch, tmp_path):
+    monkeypatch.setattr(ws.sys, "platform", "darwin")
+    monkeypatch.setattr(ws.shutil, "which", lambda n: "/usr/bin/sandbox-exec" if n == "sandbox-exec" else None)
+    argv, note = ws._wrap(["npm", "ci"], str(tmp_path))
+    assert argv[:2] == ["/usr/bin/sandbox-exec", "-p"] and str(tmp_path) in argv[2] and "deny file-write" in argv[2]
+
+
+def test_wrap_elsewhere_runs_execution_free(monkeypatch, tmp_path):
+    monkeypatch.setattr(ws.sys, "platform", "win32")
+    argv, note = ws._wrap(["npm", "ci", "--ignore-scripts"], str(tmp_path))
+    assert argv == ["npm", "ci", "--ignore-scripts"] and "no project code" in note
+
+
+def test_prepare_with_a_missing_tool_reports_it(monkeypatch, tmp_path):
+    (tmp_path / "pnpm-lock.yaml").write_text("{}")
+    monkeypatch.setattr(ws.shutil, "which", lambda n: None)
+    r = ws.prepare(str(tmp_path))
+    assert r["ran"] is False and r["ok"] is False and "pnpm" in r["note"]
+
+
+def test_prepare_runs_with_the_cli_environment(monkeypatch, tmp_path):
+    (tmp_path / "package-lock.json").write_text("{}")
+    seen = {}
+    monkeypatch.setenv("GITHUB_TOKEN", "secret")
+    monkeypatch.setattr(ws.shutil, "which", lambda n: n)
+    monkeypatch.setattr(ws, "_wrap", lambda argv, wt: (argv, "test"))
+
+    def fake_run(argv, **k):
+        seen.update(argv=argv, **k)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    monkeypatch.setattr(ws.subprocess, "run", fake_run)
+    r = ws.prepare(str(tmp_path))
+    assert r["ran"] and r["ok"] and "GITHUB_TOKEN" not in seen["env"] and seen["cwd"] == str(tmp_path)

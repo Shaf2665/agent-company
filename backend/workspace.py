@@ -249,3 +249,70 @@ def run_env(extra=None):
     env = {k: v for k, v in os.environ.items() if k.upper() in ENV_KEEP or k.upper().startswith(ENV_KEEP_PREFIXES)}
     env.update(extra or {})
     return env
+
+
+# ---------- preparing dependencies without running project code ----------
+PREPARE_TIMEOUT = 900
+_NODE = [("package-lock.json", ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]),
+         ("pnpm-lock.yaml", ["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"]),
+         ("yarn.lock", ["yarn", "install", "--frozen-lockfile", "--ignore-scripts"])]
+
+
+def prepare_plan(wt):
+    """The install steps for a worktree, chosen by its lockfile. Install scripts are always off and Python packages are
+    prebuilt only, so no code from the project or its dependencies runs while installing."""
+    steps = []
+    for lockfile, argv in _NODE:
+        if os.path.isfile(os.path.join(wt, lockfile)):
+            steps.append(list(argv))
+            break
+    if os.path.isfile(os.path.join(wt, "requirements.txt")):
+        venv_python = os.path.join(".venv", "Scripts", "python.exe") if os.name == "nt" else os.path.join(".venv", "bin", "python")
+        steps += [[sys.executable, "-m", "venv", ".venv"],
+                  [venv_python, "-m", "pip", "install", "--only-binary=:all:", "--disable-pip-version-check", "-r", "requirements.txt"]]
+    return steps
+
+
+def _caches():
+    home = os.path.expanduser("~")
+    return [p for p in (os.path.join(home, ".npm"), os.path.join(home, ".cache"), os.path.join(home, "Library", "Caches"),
+                        os.path.join(home, ".local", "share", "pnpm")) if os.path.isdir(p)]
+
+
+def _wrap(argv, wt):
+    """Runs a step inside the operating system's sandbox where one is available: the whole disk read-only except the
+    worktree and package caches. Elsewhere (Windows) the step itself runs no project code."""
+    if sys.platform.startswith("linux") and shutil.which("bwrap"):
+        binds = ["--bind", wt, wt]
+        for c in _caches():
+            binds += ["--bind", c, c]
+        return ([shutil.which("bwrap"), "--ro-bind", "/", "/", *binds, "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+                 "--share-net", "--die-with-parent", "--chdir", wt, *argv], "in a bubblewrap sandbox")
+    if sys.platform == "darwin" and shutil.which("sandbox-exec"):
+        allowed = " ".join(f'(subpath "{p}")' for p in [wt, *_caches(), "/private/tmp", "/private/var/folders", "/dev"])
+        profile = f"(version 1)(allow default)(deny file-write*)(allow file-write* {allowed})"
+        return [shutil.which("sandbox-exec"), "-p", profile, *argv], "in a sandbox-exec sandbox"
+    return argv, "with install scripts off, so no project code runs"
+
+
+def prepare(wt, timeout=PREPARE_TIMEOUT):
+    """Installs a worktree's dependencies before an agent works in it. Never raises: {ran, ok, command, note}."""
+    steps = prepare_plan(wt)
+    if not steps:
+        return {"ran": False, "ok": True, "command": None, "note": "Nothing to prepare"}
+    tool = steps[0][0]
+    if not os.path.isabs(tool) and not shutil.which(tool):
+        return {"ran": False, "ok": False, "command": " ".join(steps[0]), "note": f"{tool} is not installed, so dependencies were not prepared"}
+    env, notes = run_env(), []
+    for step in steps:
+        exe = step[0] if os.path.isabs(step[0]) or step[0].startswith(".venv") else (shutil.which(step[0]) or step[0])
+        argv, how = _wrap([os.path.join(wt, exe) if exe.startswith(".venv") else exe, *step[1:]], wt)
+        try:
+            r = subprocess.run(argv, cwd=wt, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return {"ran": True, "ok": False, "command": " ".join(step), "note": f"{step[0]} could not finish: {e}"}
+        if r.returncode != 0:
+            return {"ran": True, "ok": False, "command": " ".join(step), "note": (r.stderr or r.stdout).strip()[-400:]}
+        notes.append(how)
+    return {"ran": True, "ok": True, "command": " && ".join(" ".join(s) for s in steps), "note": f"Prepared {notes[0]}"}
