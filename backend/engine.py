@@ -28,6 +28,7 @@ PROBE_EVERY = 300  # seconds between Antigravity usage reads while Antigravity a
 _agy = None  # the last Antigravity usage snapshot (usage_probe.antigravity)
 _agy_at = 0.0
 _agy_lock = asyncio.Lock()
+_agy_fail_at = 0.0
 _probe_due = 0.0
 
 
@@ -123,6 +124,9 @@ async def agent_complete(agent, system, prompt, images=None):
         if not res["ok"]:
             if res.get("stopped"):
                 raise StoppedError(res["error"])
+            if res.get("credits_unconfirmed"):  # refuse rather than risk spending AI credits; another agent takes the task
+                raise QuotaError("Antigravity could not confirm that AI credits are off for this run, so it was not started. "
+                                 "The task goes to another agent; update agy or check its settings.")
             if res["limit_hit"]:
                 await cli_usage_apply(agent["vendor"], res, agent=agent)
                 raise QuotaError(res["error"])
@@ -205,7 +209,13 @@ async def _account(vendor):
         last = await db.cli_usage.find_one({"vendor": vendor, "account": {"$nin": ["unknown", None]}}, {"_id": 0, "account": 1},
                                            sort=[("updated_at", -1)])
         return (last or {}).get("account", "unknown")
-    await db.cli_usage.delete_many({"vendor": vendor, "account": {"$ne": acct}})
+    # records made before the account was known (migrated ones) become this account's, keeping their numbers
+    for u in await db.cli_usage.find({"vendor": vendor, "account": {"$in": ["unknown", None]}}, {"_id": 0, "pool": 1}).to_list(20):
+        if await db.cli_usage.find_one({"vendor": vendor, "account": acct, "pool": u.get("pool")}, {"_id": 0, "pool": 1}):
+            await db.cli_usage.delete_one({"vendor": vendor, "account": {"$in": ["unknown", None]}, "pool": u.get("pool")})
+        else:
+            await db.cli_usage.update_one({"vendor": vendor, "account": {"$in": ["unknown", None]}, "pool": u.get("pool")}, {"$set": {"account": acct}})
+    await db.cli_usage.delete_many({"vendor": vendor, "account": {"$ne": acct}})  # a different account signed in: its numbers no longer apply
     return acct
 
 
@@ -268,16 +278,23 @@ async def _antigravity_result(res, agent):
 async def refresh_antigravity(force=False):
     """Reads Antigravity's real usage (agy -p /usage, no turn) and applies it. None when it cannot be read: the records keep
     their last values, marked unavailable, and nothing is paused or restored on them."""
-    global _agy, _agy_at
+    global _agy, _agy_at, _agy_fail_at
     async with _agy_lock:
-        if not force and _agy and time.time() - _agy_at < 60:
+        age = time.time() - _agy_at
+        if _agy and (age < 30 or (not force and age < 60)):  # a read this recent is reused, but still applied (a hire, an edit)
+            async with _usage_lock:
+                await apply_antigravity(_agy)
             return _agy
+        if time.time() - _agy_fail_at < 60:  # a failed read is not retried at once (restores and runs all ask for one)
+            return None
         snap = await asyncio.to_thread(usage_probe.antigravity)
         if snap is None:
-            _agy, _agy_at = None, 0.0
+            _agy, _agy_at, _agy_fail_at = None, 0.0, time.time()
             await db.cli_usage.update_many({"vendor": "antigravity"}, {"$set": {"error": "unavailable"}})
+            if usage_probe.disabled_reason() and not await db.activity.find_one({"kind": "usage_probe_off"}, {"_id": 0, "id": 1}):
+                await activity("usage_probe_off", usage_probe.disabled_reason())
             return None
-        _agy, _agy_at = snap, time.time()
+        _agy, _agy_at, _agy_fail_at = snap, time.time(), 0.0
         async with _usage_lock:
             await apply_antigravity(snap)
         return snap
@@ -308,10 +325,13 @@ async def apply_antigravity(snap):
     await db.cli_usage.delete_many({"vendor": "antigravity", "$or": [{"pool": {"$nin": list(docs)}}, {"account": {"$ne": account}}]})
     for a in await db.agents.find({"runtime": "cli", "vendor": "antigravity"}, {"_id": 0}).to_list(200):
         pool = usage_probe.pool_for_model(a.get("model"), snap["pools"], snap.get("labels") or {}, snap.get("default_model"))
+        partial = not snap.get("labels") or (a.get("model") in (None, "", "default") and not snap.get("default_model"))
+        if pool is None and partial and a.get("pool") in docs:
+            pool = a["pool"]  # this read lacked the model list or the default model: keep the pool we knew, never drop to none
         d = docs.get(pool)
         if not d:  # the provider does not say which pool this model draws from: no numbers, never another pool's
             await db.agents.update_one({"id": a["id"]}, {"$set": {"pool": None, "account": account, "windows": [], "quota_used": 0,
-                                                                  "quota_limit": 100, "quota_unit": "%", "quota_soft": True}})
+                                                                  "quota_limit": 100, "quota_unit": "%", "quota_soft": True, "plan": "Subscription"}})
             continue
         upd = {"pool": pool, "account": account, "windows": d["windows"], "quota_used": d["used"], "quota_limit": 100,
                "quota_unit": "%", "plan": "Subscription", "quota_soft": False, "window_hours": 5}
@@ -331,6 +351,10 @@ async def migrate_usage():
         await db.cli_usage.drop_index("vendor")
     await db.cli_usage.delete_many({"vendor": "antigravity", "pool": {"$exists": False}})
     await db.cli_usage.update_many({"pool": {"$exists": False}}, {"$set": {"pool": "all", "account": "unknown"}})
+    # Antigravity agents drop the old token estimate until the first real read places them in a pool
+    await db.agents.update_many({"runtime": "cli", "vendor": "antigravity", "pool": {"$exists": False}},
+                                {"$set": {"pool": None, "windows": [], "quota_used": 0, "quota_limit": 100, "quota_unit": "%",
+                                          "plan": "Subscription", "quota_soft": True}})
 
 
 async def _still_limited(a):
@@ -349,7 +373,10 @@ async def _still_limited(a):
     else:
         return False, None, None
     out = _exhausted(doc.get("windows"))
-    return (True, _latest_reset(out), f"{doc.get('pool_label') or 'Subscription'} limit still reached") if out else (False, None, None)
+    if not out:
+        return False, None, None
+    until = max(parse(_latest_reset(out)), now() + timedelta(minutes=5))  # a reset already past but still at 0: check again later
+    return True, iso(until), f"{doc.get('pool_label') or 'Subscription'} limit still reached"
 
 
 async def cooldown(agent_id, reason):
@@ -392,6 +419,9 @@ async def restore_quotas():
                 continue
             await db.agents.update_one({"id": a["id"]}, {"$set": {"status": "idle", "cooldown_reason": None,
                                                                   "reset_at": iso(now() + timedelta(hours=a.get("window_hours") or 5))}})
+            if a["vendor"] != "antigravity":  # roll its record over and mirror it, or the scheduler still sees 100%
+                async with _usage_lock:
+                    await _cli_usage_apply(a["vendor"], {}, None)
             await activity("restore", f"{a['name']} has quota again (checked with the provider) — back to work.", a["id"])
             continue
         await db.agents.update_one({"id": a["id"]}, {"$set": {
@@ -1091,7 +1121,10 @@ async def create_task(pid, stage_key, title, description, role, priority=2, crea
 async def recover():
     """At startup: work that was running when AgentOS stopped goes back to the queue, with a note saying why.
     Jobs on connector machines keep running there and report back."""
-    await migrate_usage()
+    try:
+        await migrate_usage()
+    except Exception:  # never let a migration problem stop the scheduler
+        log.exception("usage migration failed")
     for t in await db.tasks.find({"status": {"$in": ["in_progress", "in_review"]}}, {"_id": 0}).to_list(500):
         a = await db.agents.find_one({"id": t.get("assignee_id")}, {"_id": 0, "runtime": 1, "name": 1})
         if a and a.get("runtime") == "connector" and await db.connector_jobs.find_one(

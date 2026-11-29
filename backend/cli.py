@@ -314,4 +314,6 @@ def run(vendor, model, prompt, timeout=None, key=None, folder=None):
         # only the CLI's own error text counts: raw JSON output is full of ids and numbers that look like "429"
         if any(w in (r["error"] + " " + err[-2000:]).lower() for w in LIMIT_WORDS):
             r["limit_hit"] = True
+        if vendor == "antigravity" and "unknown setting" in err.lower():  # agy no longer knows the credits-off key
+            r["credits_unconfirmed"] = True
     return r

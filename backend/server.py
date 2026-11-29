@@ -987,6 +987,10 @@ async def usage():
     subs = [{**u, "label": VENDORS[u["vendor"]]["label"], "color": VENDORS[u["vendor"]]["color"],
              "stale": bool(u.get("fetched_at")) and (now() - parse(u["fetched_at"])).total_seconds() > engine.FRESH_SECS}
             for u in await db.cli_usage.find({"vendor": {"$in": list(vendors)}}, P).sort([("vendor", 1), ("pool", 1)]).to_list(50)]
+    if "antigravity" in vendors and not any(s["vendor"] == "antigravity" for s in subs):  # never read yet: say so, with a Refresh
+        v = VENDORS["antigravity"]
+        subs.append({"vendor": "antigravity", "pool": None, "account": "unknown", "windows": [], "source": "live", "unit": "%",
+                     "error": "unavailable", "label": v["label"], "color": v["color"], "stale": False})
     return {"agents": agents, "subscriptions": subs, "series": series, "by_model": [{"model": r["_id"], "tokens": r["t"], "calls": r["calls"]} for r in by_model],
             "by_kind": [{"kind": r["_id"], "tokens": r["t"]} for r in by_kind]}
 

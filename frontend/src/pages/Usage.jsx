@@ -30,25 +30,26 @@ function Subscription({ s, onDone }) {
         if (data.ok) toast.success(`${s.label} limits updated`); else toast.error(data.error || `${s.label} did not answer`);
       }
       onDone();
-    } catch (e) { toast.error(e.response?.data?.detail || "Could not refresh"); }
+    } catch (e) { toast.error(e.response?.data?.detail || "Could not refresh"); onDone(); }
     setBusy(false);
   };
+  const tid = `${s.vendor}${s.pool && s.pool !== "all" ? `-${s.pool}` : ""}`;
   const account = s.account && s.account !== "unknown" ? s.account.split("@")[0] : "account unknown";
   return (
     <Card className="p-5" data-testid={`usage-sub-${s.vendor}${s.pool && s.pool !== "all" ? `-${s.pool}` : ""}`}>
       <div className="flex items-center gap-2 mb-4">
         <span className="h-2.5 w-2.5 rounded-full shrink-0" style={{ background: s.color }} />
         <div className="min-w-0"><div className="text-sm text-slate-100 truncate">{s.label}{s.pool_label ? <span className="text-slate-400"> · {s.pool_label}</span> : null}</div><div className="text-[11px] text-slate-500 truncate" title={s.account}>{s.source === "live" ? account : <span className="capitalize">{s.plan} plan · {account}</span>}</div></div>
-        <span className={`ml-auto text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0 ${cls}`} title={hint} data-testid={`usage-source-${s.vendor}`}>{label}</span>
+        <span className={`ml-auto text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0 ${cls}`} title={hint} data-testid={`usage-source-${tid}`}>{label}</span>
       </div>
-      {s.error && <div className="text-xs text-rose-300 mb-2" data-testid={`usage-unavailable-${s.vendor}`}>Usage unavailable right now{s.windows?.length ? "; showing the last values read" : ""}.</div>}
+      {s.error && <div className="text-xs text-rose-300 mb-2" data-testid={`usage-unavailable-${tid}`}>Usage unavailable right now{s.windows?.length ? "; showing the last values read" : ""}.</div>}
       {s.source === "live" && !s.windows?.length
         ? <div className="text-xs text-slate-500">No limits read yet. Press Refresh, or wait for the next task.</div>
         : <LimitBars usage={s} />}
-      {s.credits != null && <div className="text-[11px] font-mono text-slate-400 mt-3" data-testid={`usage-credits-${s.vendor}`}>AI credits: {s.credits} · never spent by AgentOS</div>}
+      {s.credits != null && <div className="text-[11px] font-mono text-slate-400 mt-3" data-testid={`usage-credits-${tid}`}>AI credits: {s.credits} · never spent by AgentOS</div>}
       <div className="flex items-center justify-between mt-4">
         <span className={`text-[11px] font-mono ${s.stale ? "text-amber-300" : "text-slate-500"}`}>{s.stale ? `as of ${timeAgo(s.fetched_at)}` : `updated ${timeAgo(s.fetched_at || s.updated_at)}`}</span>
-        <button onClick={refresh} disabled={busy} title={probe ? "Reads the current limits (no request is spent)" : "Sends one tiny request to read the current limits"} data-testid={`usage-refresh-${s.vendor}`}
+        <button onClick={refresh} disabled={busy} title={probe ? "Reads the current limits (no request is spent)" : "Sends one tiny request to read the current limits"} data-testid={`usage-refresh-${tid}`}
           className="text-xs text-slate-400 hover:text-slate-200 disabled:opacity-50 flex items-center gap-1"><RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} />{busy ? "Checking…" : "Refresh"}</button>
       </div>
     </Card>

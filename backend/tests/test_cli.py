@@ -38,7 +38,8 @@ def test_antigravity_is_agy_only():
     import connector_agent
     assert catalog.VENDORS["antigravity"]["cli"] == "agy"
     assert cli.EXES["antigravity"] == ["agy"] and connector_agent.CLIS["antigravity"] == ["agy"]
-    assert connector_agent.command("antigravity", "/home/u/.local/bin/agy", "default", "hi") == ["/home/u/.local/bin/agy", "-p=hi"]
+    assert connector_agent.command("antigravity", "/home/u/.local/bin/agy", "default", "hi") == [
+        "/home/u/.local/bin/agy", "--settings", '{"useG1Credits": false}', "-p=hi"]
 
 
 def test_parse_claude_code():
@@ -277,3 +278,21 @@ def test_antigravity_limit_words(monkeypatch, err):
     monkeypatch.setattr(cli.shutil, "which", lambda n, path=None: "exe")
     monkeypatch.setattr(cli, "_exec", lambda *a, **k: (1, "", err))
     assert cli.run("antigravity", "default", "hi")["limit_hit"] is True
+
+
+def test_unknown_credit_setting_is_reported_as_unconfirmed(monkeypatch):
+    monkeypatch.setattr(cli.shutil, "which", lambda n, path=None: "exe")
+    monkeypatch.setattr(cli, "_exec", lambda *a, **k: (1, "", 'Error: --settings: unknown setting "useG1Credits"'))
+    r = cli.run("antigravity", "default", "hi")
+    assert r["ok"] is False and r["credits_unconfirmed"] is True
+
+
+def test_connector_antigravity_never_spends_credits():
+    import connector_agent
+    argv = connector_agent.command("antigravity", "/u/agy", "default", "hi")
+    assert json.loads(argv[argv.index("--settings") + 1]) == {"useG1Credits": False}
+
+
+def test_non_cli_antigravity_agents_keep_a_token_plan():
+    import catalog
+    assert all(limit >= 50000 for limit, _ in catalog.VENDORS["antigravity"]["plans"].values())

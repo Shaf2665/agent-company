@@ -14,6 +14,7 @@ PROBE_TIMEOUT = 30
 ACCOUNT_TTL = 600
 MODELS_TTL = 3600
 _cache = {}
+_disabled = None  # set when a read ever started a real turn: reading stops until AgentOS restarts
 WINDOW_LABELS = {"5h": "5-hour", "weekly": "Weekly"}
 
 
@@ -21,19 +22,33 @@ def _iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+def disabled_reason():
+    return _disabled or ""
+
+
 def probe(command, exe=None, timeout=PROBE_TIMEOUT):
-    """`agy -p /<command> --output-format json`. Returns the answer's `command.data`, or None when it is anything but a
-    turnless answer to that command (a real turn would have spent quota and is never trusted)."""
+    """`agy -p /<command> --output-format json` (read-only plan mode, AI credits off). Returns the answer's `command.data`,
+    or None when it is anything but a turnless answer to that command. A read that ever starts a real turn (a future agy
+    treating the command as a prompt) stops all reading, so it can never repeat every few minutes."""
+    global _disabled
+    if _disabled:
+        return None
     exe = exe or cli._which("antigravity")
     if not exe:
         return None
+    argv = [exe, "-p", f"/{command}", "--output-format", "json", "--mode", "plan", "--settings", json.dumps({"useG1Credits": False})]
     try:
         with tempfile.TemporaryDirectory() as cwd:  # never inside a project: the answer must not depend on a workspace
-            code, out, _ = cli._exec([exe, "-p", f"/{command}", "--output-format", "json"], None, timeout, cwd)
+            code, out, _ = cli._exec(argv, None, timeout, cwd)
         d = json.loads(out)
+        if not isinstance(d, dict):
+            return None
     except Exception:
         return None
-    cmd = d.get("command") if isinstance(d, dict) else None
+    if isinstance(d.get("num_turns"), int) and d["num_turns"] > 0:
+        _disabled = f"Reading Antigravity usage with /{command} started a real turn, so usage reading is off until AgentOS restarts."
+        return None
+    cmd = d.get("command")
     if code != 0 or d.get("num_turns") != 0 or not isinstance(cmd, dict) or cmd.get("name") != command or not isinstance(cmd.get("data"), dict):
         return None
     return cmd["data"]
@@ -121,10 +136,13 @@ def antigravity():
     if usage is None:
         return None
     fetched = _iso()
+    pools = parse_usage(usage, fetched)
+    if not pools or not any(p["windows"] for p in pools):  # an answer we cannot read (a changed format) is no answer
+        return None
     credits = probe("credits", exe) or {}
     model = probe("model", exe) or {}
     rc = credits.get("remaining_credits")
-    return {"pools": parse_usage(usage, fetched), "credits": rc if isinstance(rc, (int, float)) else None,
+    return {"pools": pools, "credits": rc if isinstance(rc, (int, float)) else None,
             "default_model": model.get("id") if isinstance(model.get("id"), str) else None, "labels": _models(exe), "fetched_at": fetched}
 
 

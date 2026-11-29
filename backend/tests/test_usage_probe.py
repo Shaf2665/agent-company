@@ -63,6 +63,7 @@ def test_default_model_without_a_known_default_has_no_pool():
 
 
 def test_probe_accepts_only_a_turnless_answer(monkeypatch):
+    monkeypatch.setattr(up, "_disabled", None)
     good = json.dumps(fixture("antigravity_credits.json"))
     monkeypatch.setattr(cli, "_which", lambda v: "agy")
     cases = [((0, good, ""), {"remaining_credits": 0, "upgrade_uri": "https://antigravity.google/g1-upgrade"}),
@@ -75,9 +76,10 @@ def test_probe_accepts_only_a_turnless_answer(monkeypatch):
     monkeypatch.setattr(cli, "_exec", lambda *a, **k: (0, good, ""))
     assert up.probe("usage") is None  # the answer is for another command
     seen = {}
+    monkeypatch.setattr(up, "_disabled", None)  # the num_turns case above switched reading off, as it should
     monkeypatch.setattr(cli, "_exec", lambda argv, *a, **k: seen.update(argv=argv) or (0, good, ""))
     up.probe("credits")
-    assert seen["argv"][1:] == ["-p", "/credits", "--output-format", "json"] and "--disable-slash-commands" not in seen["argv"]
+    assert seen["argv"][1:5] == ["-p", "/credits", "--output-format", "json"] and "--disable-slash-commands" not in seen["argv"]
 
 
 def test_probe_without_agy_is_none(monkeypatch):
@@ -92,3 +94,40 @@ def test_account_parsers():
     assert up.codex_account({}) == "unknown"
     assert up.cursor_account("✓ Logged in as a@b.c\n") == "a@b.c"
     assert up.cursor_account("Not logged in") == "unknown"
+
+
+def test_probe_runs_read_only_with_credits_off(monkeypatch):
+    seen = {}
+    good = json.dumps(fixture("antigravity_credits.json"))
+    monkeypatch.setattr(cli, "_which", lambda v: "agy")
+    monkeypatch.setattr(up, "_disabled", None)
+    monkeypatch.setattr(cli, "_exec", lambda argv, *a, **k: seen.update(argv=argv) or (0, good, ""))
+    up.probe("credits")
+    argv = seen["argv"]
+    assert argv[argv.index("--mode") + 1] == "plan"
+    assert json.loads(argv[argv.index("--settings") + 1]) == {"useG1Credits": False}
+
+
+def test_a_probe_that_starts_a_turn_stops_all_probing(monkeypatch):
+    calls = []
+    turn = json.dumps({**fixture("antigravity_credits.json"), "num_turns": 1})
+    monkeypatch.setattr(cli, "_which", lambda v: "agy")
+    monkeypatch.setattr(up, "_disabled", None)
+    monkeypatch.setattr(cli, "_exec", lambda *a, **k: calls.append(1) or (0, turn, ""))
+    assert up.probe("credits") is None
+    assert up.probe("usage") is None and up.antigravity() is None
+    assert len(calls) == 1 and "turn" in up.disabled_reason()
+
+
+def test_probe_survives_non_object_json(monkeypatch):
+    monkeypatch.setattr(cli, "_which", lambda v: "agy")
+    monkeypatch.setattr(up, "_disabled", None)
+    for out in ("null", "[]", "3"):
+        monkeypatch.setattr(cli, "_exec", lambda *a, o=out, **k: (0, o, ""))
+        assert up.probe("usage") is None
+
+
+def test_an_answer_with_no_pools_is_unavailable(monkeypatch):
+    monkeypatch.setattr(cli, "_which", lambda v: "agy")
+    monkeypatch.setattr(up, "probe", lambda cmd, exe=None, timeout=30: {"groups": []} if cmd == "usage" else {})
+    assert up.antigravity() is None

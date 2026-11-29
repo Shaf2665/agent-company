@@ -479,8 +479,8 @@ def command(vendor, exe, model, prompt):
         return [x.replace("{prompt}", prompt).replace("{model}", m or "") for x in shlex.split(tpl)]
     if vendor == "copilot":
         return [exe, "-p", prompt, "--allow-all-tools"] + (["--model", m] if m else [])
-    if vendor == "antigravity":
-        return [exe, "-p=" + prompt] + (["--model", m] if m else [])
+    if vendor == "antigravity":  # AI credits off for this session: never spent (agy rejects the run if the key is unknown)
+        return [exe, "--settings", json.dumps({"useG1Credits": False}), "-p=" + prompt] + (["--model", m] if m else [])
     if vendor == "hermes":
         return [exe, "chat", "-q", prompt] + (["-m", m] if m else [])
     if vendor == "openclaw":
