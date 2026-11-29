@@ -110,10 +110,12 @@ def ensure_repo(pid, source, origin=None, base_branch=None, seed=None, token=Non
             elif source == "local":
                 if not origin or not os.path.isdir(origin):
                     raise WorkspaceError("That folder does not exist on this machine")
-                try:
-                    _git(["rev-parse", "--git-dir"], cwd=origin)
+                try:  # the folder itself, not a repository somewhere above it (a home folder can be one)
+                    top = _git(["rev-parse", "--show-toplevel"], cwd=origin)
                 except WorkspaceError:
-                    raise WorkspaceError("That folder is not a git repository") from None
+                    top = ""
+                if not top or os.path.normcase(os.path.realpath(top)) != os.path.normcase(os.path.realpath(origin)):
+                    raise WorkspaceError("That folder is not a git repository")
                 _git(["clone", "--", origin, path])
             elif source == "github":
                 m = re.search(r"github\.com[/:]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", origin or "")
