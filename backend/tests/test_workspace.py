@@ -144,16 +144,12 @@ def test_remove_worktree(tmp_path):
 
 
 def test_no_repository_hook_runs_when_agentos_commits(tmp_path):
-    ws.ensure_repo("p1", "new", seed={"a.txt": "a
-"})
+    ws.ensure_repo("p1", "new", seed={"a.txt": "a\n"})
     marker = tmp_path / "hook-ran.txt"
     hook = Path(ws.repo_path("p1")) / ".git" / "hooks" / "post-commit"
-    hook.write_text(f"#!/bin/sh
-echo ran > '{marker.as_posix()}'
-")
+    hook.write_text(f"#!/bin/sh\necho ran > '{marker.as_posix()}'\n")
     hook.chmod(0o755)
     wt = ws.ensure_worktree("p1", "t1", "agentos/x/t1", "main")
-    ws.write_files(wt, {"b.txt": "b
-"})
+    ws.write_files(wt, {"b.txt": "b\n"})
     assert ws.checkpoint(wt, "Linus", "run 1")
     assert not marker.exists()
