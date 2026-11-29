@@ -100,7 +100,8 @@ def test_build_commands():
     assert cli.build("codex", "codex", "gpt-6-luna", "hi")[0][-3:] == ["-m", "gpt-6-luna", "-"]
     assert cli.build("copilot", "copilot", "default", "hi") == (["copilot", "--output-format", "json", "-s"], "hi")
     assert cli.build("antigravity", "agy", "m1", "hi") == (
-        ["agy", "--output-format", "stream-json", "--input-format", "stream-json", "--mode", "plan", "--model", "m1"],
+        ["agy", "--output-format", "stream-json", "--input-format", "stream-json", "--mode", "plan",
+         "--settings", '{"useG1Credits": false}', "--model", "m1"],
         '{"event": "user", "message": {"content": "hi"}}\n')
     assert cli.build("cursor", "cursor-agent", "auto", "hi") == (
         ["cursor-agent", "-p", "--mode", "ask", "--trust", "--output-format", "stream-json", "--model", "auto"], "hi")
@@ -260,3 +261,19 @@ def test_task_runs_reuse_one_emptied_folder_per_agent(monkeypatch, tmp_path):
     assert seen == [str(tmp_path / "runs" / "agent1")] * 2
     cli.run("codex", "default", "hi")  # chat and planning: the shared work folder, as before
     assert seen[-1] == str(tmp_path)
+
+
+def test_antigravity_never_spends_ai_credits():
+    argv, stdin = cli.build("antigravity", "agy", "default", "hi")
+    i = argv.index("--settings")
+    assert json.loads(argv[i + 1]) == {"useG1Credits": False}
+    assert json.loads(stdin)["message"]["content"] == "hi"
+    assert "antigravity" in cli.LIVE
+
+
+@pytest.mark.parametrize("err", ["RESOURCE_EXHAUSTED: quota", "Your AI credits balance is too low to continue.",
+                                 "You have exhausted your capacity on this model", "weekly quota reached"])
+def test_antigravity_limit_words(monkeypatch, err):
+    monkeypatch.setattr(cli.shutil, "which", lambda n, path=None: "exe")
+    monkeypatch.setattr(cli, "_exec", lambda *a, **k: (1, "", err))
+    assert cli.run("antigravity", "default", "hi")["limit_hit"] is True
