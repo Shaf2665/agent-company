@@ -272,11 +272,11 @@ Agents receive this map (each file in one line, with what it defines and what it
 
 | Label | Meaning |
 |---|---|
-| **Live from CLI** | Real numbers reported by Claude Code or Codex: each limit window, percent used, and when it resets. |
+| **Live from CLI** | Real numbers from the coding agent: each limit window, percent used, and when it resets. Claude Code and Codex report them after every run. Antigravity's are read from its own usage answer, one card per model pool (Gemini models; Claude and GPT models), without spending a request. |
 | **Counted** | Copilot requests the app has used, against the plan you picked. |
-| **Estimate** | Tokens the app has used on Antigravity or Cursor, against an estimated limit. An estimate never pauses an agent. |
+| **Estimate** | Tokens the app has used on Cursor, against an estimated limit. An estimate never pauses an agent. |
 
-When a subscription reaches its limit, its agents rest until the limit resets and their work goes to a teammate. **Refresh** sends one small request to read the current numbers.
+When a pool reaches its limit, only the agents on that pool rest; their work goes to a teammate. They come back only after a fresh check shows every window in their pool has quota left. Each card names the signed-in account when the CLI reports it. Old numbers are marked "as of", and numbers that can't be read are marked "unavailable" rather than guessed. Antigravity's AI credits appear on their own line: AgentOS turns credit overages off for its runs and never spends them. **Refresh** reads Antigravity's numbers for free. For the others it sends one small request.
 
 ### 5.9 Start over
 
@@ -359,11 +359,11 @@ cd backend
 .venv\Scripts\activate
 
 # no database or server needed
-python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py tests/test_verdict.py -n 0
+python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py tests/test_verdict.py tests/test_usage_probe.py -n 0
 
 # needs MongoDB running
 $env:MONGO_URL = "mongodb://localhost:27017"
-python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py tests/test_groundwork.py -n 0
+python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py tests/test_groundwork.py tests/test_pools.py -n 0
 
 # needs the backend running; these RESET the workspace and spend a few small Codex requests
 $env:REACT_APP_BACKEND_URL = "http://localhost:8001"
