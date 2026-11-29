@@ -18,7 +18,7 @@ VENDORS = {
                "plans": {"Free": [50000, 24], "Pro": [400000, 24]},
                "strengths": ["frontend", "implementation"]},
     "antigravity": {"label": "Google Antigravity", "cli": "agy", "color": "#F59E0B", "models": ALL_MODELS,
-                    "plans": {"Free": [60000, 24], "Pro": [500000, 24]},
+                    "plans": {"Subscription": [100, 5]},  # real windows come from agy's /usage
                     "strengths": ["devops", "testing", "docs"]},
     # Copilot bills premium requests per month, not tokens: plans are [requests, hours].
     "copilot": {"label": "GitHub Copilot CLI", "cli": "copilot", "color": "#6E40C9", "models": ALL_MODELS,

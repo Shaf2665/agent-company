@@ -1,0 +1,162 @@
+# Quotas by vendor, account and pool; real Antigravity windows; restore only after a fresh check.
+# Run: MONGO_URL=mongodb://localhost:27017 python -m pytest tests/test_pools.py -n 0
+import asyncio
+import copy
+import json
+import os
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.skipif(not os.environ.get("MONGO_URL"), reason="needs MONGO_URL")
+DB = "agentos_test_pools"
+FIX = Path(__file__).parent / "fixtures" / "cli"
+
+
+def snapshot(engine, fetched=None, exhaust=None, weekly_exhausted=False):
+    import usage_probe as up
+    fetched = fetched or engine.iso()
+    data = copy.deepcopy(json.loads((FIX / "antigravity_usage.json").read_text(encoding="utf-8"))["command"]["data"])
+    for g in data["groups"]:
+        for b in g["buckets"]:
+            if exhaust and b["id"].startswith(exhaust + "-") and (b["window"] == "5h" or weekly_exhausted):
+                b["remaining_fraction"] = 0
+                b["reset_time"] = engine.iso(engine.now() + timedelta(hours=100 if b["window"] == "weekly" else 2))
+    labels = up.parse_models((FIX / "antigravity_models.txt").read_text(encoding="utf-8"))
+    return {"pools": up.parse_usage(data, fetched), "credits": 0, "default_model": "gemini-4-neon-high", "labels": labels, "fetched_at": fetched}
+
+
+def run(body, monkeypatch):
+    async def main():
+        from motor.motor_asyncio import AsyncIOMotorClient
+        import engine
+        import usage_probe
+        client = AsyncIOMotorClient(os.environ["MONGO_URL"])
+        await client.drop_database(DB)
+        db = client[DB]
+        engine.init(db)
+        engine._agy = None
+        state = {"snap": snapshot(engine)}
+        monkeypatch.setattr(usage_probe, "account", lambda v: "unknown")
+        monkeypatch.setattr(usage_probe, "antigravity", lambda: state["snap"])
+        base = {"status": "idle", "enabled": True, "stats": {}, "role": "developer", "quota_used": 0, "quota_limit": 100,
+                "window_hours": 5, "reset_at": engine.iso(engine.now() + timedelta(hours=5)), "vendor": "antigravity", "runtime": "cli"}
+        await db.agents.insert_many([{**base, "id": "g1", "name": "G1", "model": "gemini-4-neon-high"},
+                                     {**base, "id": "t1", "name": "T1", "model": "claude-opus-5-5-high"},
+                                     {**base, "id": "u1", "name": "U1", "model": "mystery-model"},
+                                     {**base, "id": "d1", "name": "D1", "model": "default"}])
+
+        async def agent(aid):
+            return await db.agents.find_one({"id": aid}, {"_id": 0})
+        try:
+            await body(engine, db, agent, state)
+        finally:
+            await asyncio.sleep(0.05)
+            await client.drop_database(DB)
+    asyncio.run(main())
+
+
+def test_each_agent_gets_its_own_pool(monkeypatch):
+    async def body(engine, db, agent, state):
+        await engine.refresh_antigravity(force=True)
+        g, t, u, d = await agent("g1"), await agent("t1"), await agent("u1"), await agent("d1")
+        assert (g["pool"], g["quota_used"], g["quota_unit"]) == ("gemini", 35, "%")
+        assert (t["pool"], t["quota_used"]) == ("3p", 50)
+        assert d["pool"] == "gemini"  # "default" is agy's current default model, read from /model
+        assert u["pool"] is None and u["windows"] == []  # never a guessed pool
+        docs = await db.cli_usage.find({"vendor": "antigravity"}, {"_id": 0}).to_list(10)
+        assert sorted(x["pool"] for x in docs) == ["3p", "gemini"]
+        assert all(x["account"] == "unknown" and x["source"] == "live" and x["credits"] == 0 for x in docs)
+    run(body, monkeypatch)
+
+
+def test_an_exhausted_pool_cools_only_its_own_agents(monkeypatch):
+    async def body(engine, db, agent, state):
+        state["snap"] = snapshot(engine, exhaust="3p")
+        await engine.refresh_antigravity(force=True)
+        t = await agent("t1")
+        assert t["status"] == "cooldown" and engine.parse(t["reset_at"]) > engine.now() + timedelta(hours=1)
+        for aid in ("g1", "u1", "d1"):
+            assert (await agent(aid))["status"] == "idle", aid
+    run(body, monkeypatch)
+
+
+def test_stale_data_cools_nobody(monkeypatch):
+    async def body(engine, db, agent, state):
+        state["snap"] = snapshot(engine, fetched=engine.iso(engine.now() - timedelta(minutes=20)), exhaust="3p")
+        await engine.refresh_antigravity(force=True)
+        assert (await agent("t1"))["status"] == "idle"
+    run(body, monkeypatch)
+
+
+def test_a_limit_error_on_an_agent_without_a_pool_cools_only_it(monkeypatch):
+    async def body(engine, db, agent, state):
+        await engine.refresh_antigravity(force=True)
+        await engine.cli_usage_apply("antigravity", {"limit_hit": True}, agent=await agent("u1"))
+        assert (await agent("u1"))["status"] == "cooldown"
+        for aid in ("g1", "t1", "d1"):
+            assert (await agent(aid))["status"] == "idle", aid
+    run(body, monkeypatch)
+
+
+def test_restore_waits_for_a_fresh_check_of_every_window(monkeypatch):
+    async def body(engine, db, agent, state):
+        await engine.refresh_antigravity(force=True)
+        past = engine.iso(engine.now() - timedelta(minutes=1))
+        await db.agents.update_one({"id": "t1"}, {"$set": {"status": "cooldown", "reset_at": past}})
+        # the 5-hour window reset but the weekly one is still exhausted: stays in cooldown until the weekly reset
+        state["snap"] = snapshot(engine, exhaust="3p", weekly_exhausted=True)
+        engine._agy = None
+        await engine.restore_quotas()
+        t = await agent("t1")
+        assert t["status"] == "cooldown" and engine.parse(t["reset_at"]) > engine.now() + timedelta(hours=50)
+        # usage cannot be read: the cooldown is extended, never restored on a guess
+        await db.agents.update_one({"id": "t1"}, {"$set": {"reset_at": past}})
+        state["snap"] = None
+        engine._agy = None
+        await engine.restore_quotas()
+        t = await agent("t1")
+        assert t["status"] == "cooldown" and engine.now() < engine.parse(t["reset_at"]) <= engine.now() + timedelta(minutes=6)
+        # fresh data with quota left in every window: back to work
+        await db.agents.update_one({"id": "t1"}, {"$set": {"reset_at": past}})
+        state["snap"] = snapshot(engine)
+        engine._agy = None
+        await engine.restore_quotas()
+        assert (await agent("t1"))["status"] == "idle"
+    run(body, monkeypatch)
+
+
+def test_claude_restore_waits_for_the_providers_reset_times(monkeypatch):
+    async def body(engine, db, agent, state):
+        later = engine.iso(engine.now() + timedelta(days=2))
+        await db.agents.insert_one({"id": "c1", "name": "C1", "vendor": "claude_code", "runtime": "cli", "status": "cooldown", "enabled": True,
+                                    "role": "developer", "stats": {}, "window_hours": 5, "reset_at": engine.iso(engine.now() - timedelta(minutes=1))})
+        await db.cli_usage.insert_one({"vendor": "claude_code", "account": "unknown", "pool": "all", "source": "live", "unit": "%",
+                                       "windows": [{"key": "five_hour", "label": "5-hour", "used_pct": 20, "resets_at": engine.iso()},
+                                                   {"key": "seven_day", "label": "Weekly", "used_pct": 100, "resets_at": later}]})
+        await engine.restore_quotas()
+        c = await agent("c1")
+        assert c["status"] == "cooldown" and c["reset_at"] == later
+    run(body, monkeypatch)
+
+
+def test_old_records_migrate(monkeypatch):
+    async def body(engine, db, agent, state):
+        await db.cli_usage.insert_many([{"vendor": "antigravity", "limit": 500000, "source": "estimate", "used": 1234},
+                                        {"vendor": "codex", "limit": 100, "source": "live", "used": 40}])
+        await engine.migrate_usage()
+        assert not await db.cli_usage.find_one({"vendor": "antigravity"})
+        c = await db.cli_usage.find_one({"vendor": "codex"}, {"_id": 0})
+        assert (c["pool"], c["account"], c["used"]) == ("all", "unknown", 40)
+    run(body, monkeypatch)
+
+
+def test_probe_failure_marks_usage_unavailable(monkeypatch):
+    async def body(engine, db, agent, state):
+        await engine.refresh_antigravity(force=True)
+        state["snap"] = None
+        assert await engine.refresh_antigravity(force=True) is None
+        docs = await db.cli_usage.find({"vendor": "antigravity"}, {"_id": 0}).to_list(10)
+        assert docs and all(d["error"] == "unavailable" and d["windows"] for d in docs)  # last values kept, marked
+    run(body, monkeypatch)
