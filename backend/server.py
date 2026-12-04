@@ -573,6 +573,49 @@ async def get_task(tid: str):
     return t
 
 
+class CodeIn(BaseModel):
+    source: str
+    origin: Optional[str] = None
+    base_branch: Optional[str] = None
+
+
+@api.get("/projects/{pid}/code")
+async def project_code(pid: str):
+    p = await db.projects.find_one({"id": pid}, {"_id": 0, "code": 1, "repo_url": 1})
+    if not p:
+        raise HTTPException(404, "Project not found")
+    return {"code": p.get("code"), "repo_url": p.get("repo_url")}
+
+
+@api.post("/projects/{pid}/code")
+async def set_project_code(pid: str, body: CodeIn):
+    """Gives the project its own repository: agents' work then goes to a branch per task."""
+    if body.source not in ("github", "local", "new"):
+        raise HTTPException(400, "Choose GitHub, a folder on this machine, or a new repository")
+    if not await db.projects.find_one({"id": pid}, {"_id": 0, "id": 1}):
+        raise HTTPException(404, "Project not found")
+    try:
+        return await engine.setup_code(pid, body.source, (body.origin or "").strip() or None, (body.base_branch or "").strip() or None)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+@api.post("/projects/{pid}/code/reset")
+async def reset_project_code(pid: str):
+    """Removes AgentOS's copy of the project's code (the original is untouched), so another source can be set up."""
+    if not await engine.reset_code(pid):
+        raise HTTPException(409, "An agent is working on this project; stop it first")
+    return {"ok": True}
+
+
+@api.post("/tasks/{tid}/undo")
+async def undo_task(tid: str):
+    """Drops the task's last run from its branch."""
+    if not await engine.undo_task(tid):
+        raise HTTPException(409, "Nothing to undo (or an agent is working on it)")
+    return {"ok": True}
+
+
 @api.post("/tasks/{tid}/stop")
 async def stop_task(tid: str):
     """Stops the agent working on this task; the task goes back to the queue (not counted as an error)."""

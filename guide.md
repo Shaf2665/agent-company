@@ -240,7 +240,16 @@ Open a project from **Projects**.
 | **Tasks** tab | Every task; click one to read its output and history. |
 | **Deliverables** tab | What agents produced. |
 | **Map** tab | The project map (see 5.7). |
+| **Git** tab | The project's **Code home** (below), plus GitHub branches, commits and the pull-request switch. |
 | **Autopilot** switch | Off pauses everything on this project. |
+
+**Code home: give the project its own repository.** Open the project's **Git** tab, choose where the code comes from, and press **Set up**:
+
+- **GitHub repository:** its address, such as `https://github.com/you/site`. A private repository needs `GITHUB_TOKEN` in `backend/.env`; the token is used only for the download and never written into the repository.
+- **Folder on this machine:** the path of a git repository you already have. AgentOS works on its own copy, so your folder isn't touched.
+- **New repository from the project's files:** starts one from the project drive.
+
+To use another source later, press **Reset** on the card. It removes only AgentOS's copy and its task branches; your original is untouched. After that, each task gets its own branch, and every agent run is saved on it as a checkpoint. In the task, **Undo last run** removes the latest checkpoint. A red note lists protected files the run changed (agent settings, git hooks, CI): check them before merging. Nothing reaches your original repository until you approve the merge.
 
 ### 5.5 Approvals
 
@@ -359,11 +368,11 @@ cd backend
 .venv\Scripts\activate
 
 # no database or server needed
-python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py tests/test_verdict.py tests/test_usage_probe.py -n 0
+python -m pytest tests/test_install.py tests/test_auth.py tests/test_cli.py tests/test_graph.py tests/test_storage_local.py tests/test_signin.py tests/test_verdict.py tests/test_usage_probe.py tests/test_workspace.py -n 0
 
 # needs MongoDB running
 $env:MONGO_URL = "mongodb://localhost:27017"
-python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py tests/test_groundwork.py tests/test_pools.py -n 0
+python -m pytest tests/test_memory.py tests/test_memory_engine.py tests/test_loop.py tests/test_cli_usage.py tests/test_groundwork.py tests/test_pools.py tests/test_code_home.py -n 0
 
 # needs the backend running; these RESET the workspace and spend a few small Codex requests
 $env:REACT_APP_BACKEND_URL = "http://localhost:8001"

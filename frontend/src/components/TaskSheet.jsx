@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { History, Send, GitPullRequest, Square } from "lucide-react";
+import { History, Send, GitPullRequest, Square, GitBranch, Undo2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, timeAgo } from "../lib/api";
 import { useStore } from "../lib/store";
@@ -37,6 +37,10 @@ export default function TaskSheet({ taskId, onClose, onChange }) {
     try { await api.post(`/tasks/${taskId}/stop`); toast.success("Stopped. The task went back to the queue."); onChange?.(); }
     catch (e) { toast.error(e.response?.data?.detail || "Could not stop the task"); }
   };
+  const undo = async () => {
+    try { await api.post(`/tasks/${taskId}/undo`); toast.success("Undid the last run"); onChange?.(); }
+    catch (e) { toast.error(e.response?.data?.detail || "Could not undo"); }
+  };
   const a = t && byId[t.assignee_id];
   return (
     <Sheet open={!!taskId} onOpenChange={(o) => !o && onClose()}>
@@ -47,6 +51,18 @@ export default function TaskSheet({ taskId, onClose, onChange }) {
             <div className="flex flex-wrap gap-2 mt-3 items-center"><TaskStatus status={t.status} /><RoleTag role={t.role} />{t.handoffs > 0 && <span className="text-[11px] text-violet-300">{t.handoffs} handoff(s)</span>}
               {["in_progress", "in_review"].includes(t.status) && <Button size="sm" variant="secondary" onClick={stop} className="ml-auto" data-testid="task-stop-btn"><Square className="h-3 w-3 mr-1" />Stop</Button>}</div>
             <p className="text-sm text-slate-400 mt-4 prose-out">{t.description}</p>
+            {t.branch && (
+              <div className="mt-4 p-3 rounded-lg bg-white/[0.02] border border-white/5" data-testid="task-branch">
+                <div className="flex items-center gap-2 text-xs text-slate-400"><GitBranch className="h-3.5 w-3.5 shrink-0" /><span className="font-mono text-slate-300 truncate">{t.branch}</span>
+                  {t.git_checkpoints?.length > 0 && !["in_progress", "in_review"].includes(t.status) && (
+                    <Button size="sm" variant="secondary" onClick={undo} className="ml-auto shrink-0" data-testid="task-undo-btn"><Undo2 className="h-3 w-3 mr-1" />Undo last run</Button>
+                  )}</div>
+                {t.guard_flags?.length > 0 && <div className="mt-2 text-xs text-rose-300" data-testid="task-guard-flags">Changed protected files (agent settings, hooks, CI or git config): {t.guard_flags.join(", ")}. Check them before this is merged.</div>}
+                {(t.git_checkpoints || []).slice().reverse().map((c) => (
+                  <div key={c.sha} className="mt-1.5 text-[11px] font-mono text-slate-500 truncate" title={(c.files || []).join(", ")}>{c.sha.slice(0, 7)} · {c.message} · {timeAgo(c.at)}</div>
+                ))}
+              </div>
+            )}
             <div className="mt-5 p-3 rounded-lg bg-white/[0.02] border border-white/5 text-sm">
               <div className="flex items-center gap-2">{a ? <><AgentAvatar agent={a} size={22} /><span>{a.name}</span></> : <span className="text-slate-500">Unassigned — the orchestrator will pick the best agent</span>}</div>
               {t.assign_reason && <div className="text-xs text-slate-500 mt-1.5">Why: {t.assign_reason}</div>}

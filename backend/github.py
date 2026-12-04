@@ -26,7 +26,7 @@ def extract_files(output, fallback_path):
     files = {}
     pattern = re.compile(r"(?:^|\n)(?:[#*\s]*(?:File|Path)?:?\s*`?([\w./-]+\.[\w]+)`?\**\s*\n)?```([\w+-]*)(?:[ \t]+(?:path|file)=([\w./-]+))?\n(.*?)```", re.S)
     for m in pattern.finditer(output):
-        path = (m.group(3) or m.group(1) or "").strip().lstrip("./")
+        path = re.sub(r"^(?:\./|/)+", "", (m.group(3) or m.group(1) or "").strip())  # keeps dot-files: .env, .claude/...
         if path and ".." not in path and "." in path.split("/")[-1]:
             files[path] = m.group(4)
     files[fallback_path] = output
