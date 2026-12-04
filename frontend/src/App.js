@@ -65,6 +65,8 @@ function AuthGate({ children }) {
   }, []);
   if (!st) return <Spinner />;
   authState.required = st.required;
+  authState.role = st.role;
+  authState.user = st.user;
   if (st.required && !st.signed_in) return <Login />;
   return children;
 }

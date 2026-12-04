@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import tempfile
 import time
@@ -37,11 +38,10 @@ def verify_password(pw, rec):
         return False
 
 
-def write_auth(home, pw):
-    """Sets the password. A new secret every time, so changing the password signs out every browser."""
+def _write_record(home, rec):
     home = Path(home)
     home.mkdir(parents=True, exist_ok=True)
-    data = json.dumps({"scrypt": hash_password(pw), "secret": secrets.token_hex(32)})
+    data = json.dumps(rec)
     fd, tmp = tempfile.mkstemp(dir=home, prefix=".auth-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -52,6 +52,40 @@ def write_auth(home, pw):
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _read_users(home):
+    try:
+        users = json.loads((Path(home) / "auth.json").read_text(encoding="utf-8")).get("users")
+        return users if isinstance(users, dict) else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def write_auth(home, pw):
+    """Sets the owner's password. A new secret every time, so changing the password signs out every browser. Other
+    users keep their accounts (and sign in again)."""
+    rec = {"scrypt": hash_password(pw), "secret": secrets.token_hex(32)}
+    users = _read_users(home)
+    if users:
+        rec["users"] = users
+    _write_record(home, rec)
+
+
+USER_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{1,31}$")
+ROLES = ("member",)
+# What a member may not touch: the owner's personal memory, the CEO, providers and sign-ins, connectors, resets,
+# user management, approvals decisions. Everything else works as for the owner.
+MEMBER_DENIED = ("/api/auth/users", "/api/memory", "/api/providers", "/api/cli/", "/api/connectors", "/api/workspace/reset",
+                 "/api/ceo", "/api/brain", "/api/github", "/api/usage/refresh")
+MEMBER_DENIED_RE = re.compile(r"^/api/(approvals/[^/]+/decide|projects/[^/]+/code(/reset)?)$")
+
+
+def member_may(path, method):
+    """False for an area only the owner may use."""
+    if path.startswith(MEMBER_DENIED) or (method not in ("GET", "HEAD") and MEMBER_DENIED_RE.match(path)):
+        return False
+    return True
 
 
 class Auth:
@@ -87,6 +121,9 @@ class Auth:
             rec = json.loads(self.file.read_text(encoding="utf-8"))
             bytes.fromhex(rec["secret"])
             rec["scrypt"]["hash"]
+            for u in (rec.get("users") or {}).values():
+                u["scrypt"]["salt"], u["scrypt"]["hash"]
+                bytes.fromhex(u["scrypt"]["salt"])
             self._rec, self._bad = rec, False
         except (OSError, ValueError, KeyError, TypeError):
             self._rec, self._bad = None, True
@@ -99,8 +136,9 @@ class Auth:
         self._load()
         return self._bad
 
-    def check_password(self, pw, ip, now=None):
-        """Returns (ok, seconds to wait). Waiting attempts are refused without being checked."""
+    def check_password(self, pw, ip, now=None, user=None):
+        """Returns (ok, seconds to wait). Waiting attempts are refused without being checked. `user` is a member's name;
+        None means the owner."""
         now = time.time() if now is None else now
         if self.locked() or not self.required():
             return False, 0
@@ -109,7 +147,10 @@ class Auth:
         entry = self._ips.setdefault(ip, [0, 0])
         if entry[1] > now:
             return False, int(entry[1] - now)
-        if verify_password(pw, self._rec["scrypt"]):
+        rec = self._rec["scrypt"] if user is None else (self._rec.get("users") or {}).get(user, {}).get("scrypt")
+        if rec is None:  # an unknown name costs the same time as a wrong password
+            verify_password(pw, {"salt": "00", "hash": "00", **SCRYPT})
+        if rec is not None and verify_password(pw, rec):
             self._ips.pop(ip, None)
             return True, 0
         entry[0] += 1
@@ -124,22 +165,80 @@ class Auth:
         entry[1] = now + wait
         return False, wait
 
-    def _sign(self, expiry):
-        return hmac.new(bytes.fromhex(self._rec["secret"]), str(expiry).encode(), hashlib.sha256).hexdigest()
+    def _key_for(self, user):
+        """The signing key: the file's secret, and for a member also their password salt (a new password signs them out)."""
+        key = bytes.fromhex(self._rec["secret"])
+        if user is None:
+            return key
+        return key + bytes.fromhex(self._rec["users"][user]["scrypt"]["salt"])
 
-    def make_cookie(self, now=None):
+    def _sign(self, expiry, user=None):
+        msg = str(expiry) if user is None else f"u:{user}:{expiry}"
+        return hmac.new(self._key_for(user), msg.encode(), hashlib.sha256).hexdigest()
+
+    def make_cookie(self, now=None, user=None):
         self._load()
         expiry = int(time.time() if now is None else now) + self.MAX_AGE
-        return f"{expiry}.{self._sign(expiry)}"
+        if user is None:
+            return f"{expiry}.{self._sign(expiry)}"
+        return f"{user.encode().hex()}.{expiry}.{self._sign(expiry, user)}"
+
+    def who(self, value, now=None):
+        """The signed-in person a cookie belongs to: ("owner", None) or (name, "member"), or None when invalid."""
+        self._load()
+        if self._rec is None or not value:
+            return None
+        parts = value.split(".")
+        user = None
+        try:
+            if len(parts) == 3:
+                user = bytes.fromhex(parts[0]).decode()
+                if user not in (self._rec.get("users") or {}):
+                    return None
+                parts = parts[1:]
+            elif len(parts) != 2:
+                return None
+            expiry, sig = parts
+            if not (expiry.isascii() and expiry.isdigit()) or len(expiry) > 12 or int(expiry) <= (time.time() if now is None else now):
+                return None
+            ok = hmac.compare_digest(sig.encode("utf-8", "replace"), self._sign(int(expiry), user).encode())
+        except (ValueError, UnicodeDecodeError, KeyError, TypeError):
+            return None
+        return (user or "owner", "member" if user else None) if ok else None
 
     def valid_cookie(self, value, now=None):
+        return self.who(value, now) is not None
+
+    # ---- members ----
+    def users(self):
         self._load()
-        if self._rec is None or not value or value.count(".") != 1:
+        return sorted((self._rec or {}).get("users") or {})
+
+    def add_user(self, name, pw):
+        name = (name or "").strip().lower()
+        if not USER_NAME.match(name) or name == "owner":
+            raise ValueError("Use 2-32 lowercase letters, digits, dots, dashes or underscores (not \"owner\")")
+        if len(pw or "") < MIN_PASSWORD:
+            raise ValueError(f"The password needs at least {MIN_PASSWORD} characters")
+        self._load()
+        if self._rec is None:
+            raise ValueError("Set the owner's password first")
+        rec = json.loads(json.dumps(self._rec))
+        rec.setdefault("users", {})[name] = {"scrypt": hash_password(pw), "role": "member", "created": int(time.time())}
+        _write_record(self.file.parent, rec)
+        self._key = None
+
+    def remove_user(self, name):
+        self._load()
+        if self._rec is None or name not in (self._rec.get("users") or {}):
             return False
-        expiry, sig = value.split(".")
-        if not (expiry.isascii() and expiry.isdigit()) or len(expiry) > 12 or int(expiry) <= (time.time() if now is None else now):
-            return False
-        return hmac.compare_digest(sig.encode("utf-8", "replace"), self._sign(int(expiry)).encode())
+        rec = json.loads(json.dumps(self._rec))
+        del rec["users"][name]
+        if not rec["users"]:
+            rec.pop("users")
+        _write_record(self.file.parent, rec)
+        self._key = None
+        return True
 
     def preview_key(self, pid):
         """Part of a project's preview address (/api/browser/p/<key>/<pid>/...). Pages sealed off from the dashboard carry no
@@ -167,6 +266,7 @@ def shared():
 
 LOGIN_ROUTES = ("/api/auth/login", "/api/auth/status", "/api/auth/logout")
 CROSS_SITE = "Requests from other sites are refused"
+MEMBER_FORBIDDEN = "Only the owner can do this"
 UNKNOWN_HOST = "AgentOS answers only on localhost until a password is set (agentos password)"
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
 
@@ -197,7 +297,16 @@ def _cookies(scope, name):
 
 
 def signed_in(a, scope):
-    return any(a.valid_cookie(v) for v in _cookies(scope, Auth.COOKIE))
+    return identity(a, scope) is not None
+
+
+def identity(a, scope):
+    """("owner", None) or (name, "member") for a valid session cookie, else None."""
+    for v in _cookies(scope, Auth.COOKIE):
+        who = a.who(v)
+        if who:
+            return who
+    return None
 
 
 def cross_site(scope):
@@ -247,9 +356,13 @@ def allowed(a, scope):
         return None
     if path.startswith("/api/connector/") and path != "/api/connector/script":
         return None  # connector machines prove themselves with their own token on every call
-    if signed_in(a, scope):
-        return None
-    return "Sign in required"
+    who = identity(a, scope)
+    if who is None:
+        return "Sign in required"
+    scope["aos_user"] = who
+    if who[1] == "member" and not member_may(path, scope.get("method") or "GET"):
+        return MEMBER_FORBIDDEN
+    return None
 
 
 class AuthMiddleware:
@@ -263,7 +376,7 @@ class AuthMiddleware:
         reason = allowed(self.auth, scope) if scope["type"] in ("http", "websocket") else None
         if reason is None:
             return await self.app(scope, receive, send)
-        refused = reason in (CROSS_SITE, UNKNOWN_HOST)
+        refused = reason in (CROSS_SITE, UNKNOWN_HOST, MEMBER_FORBIDDEN)
         if scope["type"] == "websocket":
             return await send({"type": "websocket.close", "code": 4403 if refused else 4401})
         body = json.dumps({"detail": reason}).encode()
@@ -304,19 +417,23 @@ def routes(a):
     @r.post("/login")
     async def login(request: Request):
         try:
-            pw = str((await request.json()).get("password") or "")
+            body = await request.json()
+            pw = str(body.get("password") or "")
+            user = str(body.get("username") or "").strip().lower() or None
         except (ValueError, AttributeError):
-            pw = ""
+            pw, user = "", None
+        if user == "owner":
+            user = None
         if not a.required():
             return JSONResponse({"detail": "No password is set"}, status_code=400)
-        ok, wait = a.check_password(pw, client_ip(request.scope))
+        ok, wait = a.check_password(pw, client_ip(request.scope), user=user)
         if ok:
-            res = JSONResponse({"ok": True})
-            res.set_cookie(Auth.COOKIE, a.make_cookie(), max_age=Auth.MAX_AGE, **cookie_opts)
+            res = JSONResponse({"ok": True, "user": user or "owner", "role": "member" if user else "owner"})
+            res.set_cookie(Auth.COOKIE, a.make_cookie(user=user), max_age=Auth.MAX_AGE, **cookie_opts)
             return res
         if wait:
             return JSONResponse({"detail": "Too many attempts", "retry_after": wait}, status_code=429, headers={"Retry-After": str(wait)})
-        return JSONResponse({"detail": "Wrong password"}, status_code=401)
+        return JSONResponse({"detail": "Wrong name or password" if user else "Wrong password"}, status_code=401)
 
     @r.post("/logout")
     async def logout():
@@ -327,7 +444,38 @@ def routes(a):
     @r.get("/status")
     async def status(request: Request):
         required = a.required()
-        return {"required": required, "signed_in": required and signed_in(a, request.scope)}
+        who = identity(a, request.scope) if required else None
+        return {"required": required, "signed_in": who is not None, "user": who[0] if who else None,
+                "role": ("member" if who[1] else "owner") if who else None, "has_members": bool(a.users())}
+
+    def owner_only(request):
+        who = identity(a, request.scope)
+        return who is not None and who[1] is None
+
+    @r.get("/users")
+    async def list_users(request: Request):
+        if not owner_only(request):
+            return JSONResponse({"detail": MEMBER_FORBIDDEN}, status_code=403)
+        return {"users": [{"name": n, "role": "member"} for n in a.users()]}
+
+    @r.post("/users")
+    async def add_user(request: Request):
+        if not owner_only(request):
+            return JSONResponse({"detail": MEMBER_FORBIDDEN}, status_code=403)
+        try:
+            body = await request.json()
+            a.add_user(str(body.get("name") or ""), str(body.get("password") or ""))
+        except (ValueError, AttributeError) as e:
+            return JSONResponse({"detail": str(e)}, status_code=400)
+        return {"ok": True, "users": [{"name": n, "role": "member"} for n in a.users()]}
+
+    @r.delete("/users/{name}")
+    async def delete_user(name: str, request: Request):
+        if not owner_only(request):
+            return JSONResponse({"detail": MEMBER_FORBIDDEN}, status_code=403)
+        if not a.remove_user(name):
+            return JSONResponse({"detail": "No such user"}, status_code=404)
+        return {"ok": True}
 
     return r
 

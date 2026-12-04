@@ -141,7 +141,8 @@ def test_open_without_password(tmp_path, monkeypatch):
     _, c = make(tmp_path, monkeypatch)
     for path in ("/api/", "/api/agents", "/api/connector/script", "/", "/api/browser/project/x/index.html"):
         assert c.get(path).status_code == 200, path
-    assert c.get("/api/auth/status").json() == {"required": False, "signed_in": False}
+    s = c.get("/api/auth/status").json()
+    assert s["required"] is False and s["signed_in"] is False and s["user"] is None
 
 
 def test_loopback_is_not_exempt(tmp_path, monkeypatch):
@@ -164,7 +165,8 @@ def test_login_flow(tmp_path, monkeypatch):
     for part in ("aos_session=", "httponly", "secure", "samesite=strict", "max-age=2592000", "path=/"):
         assert part in cookie, part
     assert c.get("/api/agents").status_code == 200
-    assert c.get("/api/auth/status").json() == {"required": True, "signed_in": True}
+    s = c.get("/api/auth/status").json()
+    assert s["required"] is True and s["signed_in"] is True and s["role"] == "owner"
     c.post("/api/auth/logout")
     assert c.get("/api/agents").status_code == 401
 
