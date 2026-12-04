@@ -129,6 +129,10 @@ GITHUB_TOKEN=ghp_...               # optional: pull requests and merge approvals
 | `AGENTOS_WORKDIR` | Folder the coding agents run in (default `~/.agentos/workspace`) |
 | `AGENTOS_DATA_DIR` | Where files, the memory search model and project maps are kept (default `~/.agentos/files`) |
 | `AGENTOS_HOME` | Where the installer keeps MongoDB, logs and process files (default `~/.agentos`) |
+| `NOTIFY_SMTP_HOST`, `NOTIFY_TO` | Turn on email for approvals that need you (escalations, merges, finished requirements, project proposals). `NOTIFY_TO` takes one or more addresses, comma-separated |
+| `NOTIFY_SMTP_PORT`, `NOTIFY_SMTP_USER`, `NOTIFY_SMTP_PASSWORD`, `NOTIFY_FROM` | The mail account (port 587 by default) |
+| `NOTIFY_SMTP_SECURITY` | `starttls` (default), `ssl` or `none` |
+| `NOTIFY_APP_URL` | Your AgentOS address, added to the mail as a link to Approvals |
 
 > Settings are read from these files only; nothing is hardcoded. For GitHub, a **fine-grained token** limited to your repos with *Contents* and *Pull requests* set to read & write is enough.
 

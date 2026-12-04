@@ -77,7 +77,27 @@ function ModelPicker({ agent }) {
   );
 }
 
-function AgentCard({ a, onEdit }) {
+// Approval rate of an agent's work by week, from peer review verdicts (empty weeks have no bar).
+function ScoreTrend({ weeks }) {
+  const total = (weeks || []).reduce((n, w) => n + w.reviews, 0);
+  if (!weeks) return null;
+  return (
+    <div data-testid="score-trend">
+      <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 mb-1">Review approval, last {weeks.length} weeks</div>
+      {total === 0 ? <div className="text-xs text-slate-600">No reviewed work yet</div> : (
+        <div className="flex items-end gap-1 h-8">
+          {weeks.map((w) => (
+            <div key={w.week_start} className="flex-1 bg-white/[0.04] rounded-sm h-full flex items-end" title={w.reviews ? `Week of ${w.week_start}: ${w.approval_rate}% approved of ${w.reviews} (${w.first_pass} first time)` : `Week of ${w.week_start}: no reviews`}>
+              {w.reviews > 0 && <div className="w-full bg-emerald-400/70 rounded-sm" style={{ height: `${Math.max(w.approval_rate, 6)}%` }} />}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AgentCard({ a, onEdit, scores }) {
   const { meta, reloadAgents, ws, reloadWs, providers } = useStore();
   const isCeo = ws?.ceo_id === a.id;
   const appoint = async () => { await api.post("/ceo", { agent_id: isCeo ? null : a.id }); reloadWs(); toast.success(isCeo ? "CEO role vacated" : `${a.name} is now CEO`); };
@@ -105,6 +125,7 @@ function AgentCard({ a, onEdit }) {
           <div key={l} className="rounded-lg bg-white/[0.02] py-2"><div className="font-heading text-slate-100">{n || 0}</div><div className="text-[10px] text-slate-500">{l}</div></div>
         ))}
       </div>
+      <ScoreTrend weeks={scores} />
       <div className="flex gap-1 flex-wrap">
         <Button size="sm" variant="ghost" onClick={() => onEdit(a)} data-testid={`agent-edit-${a.id}`}><Pencil className="h-3.5 w-3.5 mr-1" />Edit</Button>
         {a.status === "cooldown"
@@ -120,6 +141,7 @@ function AgentCard({ a, onEdit }) {
 function OrgChart({ agents }) {
   const { meta, ws, byId } = useStore();
   const [projects] = usePoll("/projects", 15000);
+  const [allScores] = usePoll("/scores", 60000);
   const loops = (projects || []).filter((p) => p.mode === "requirements" && p.status === "active");
   const ceo = agents.find((a) => a.id === ws?.ceo_id);
   const pms = ceo ? [ceo] : agents.filter((a) => a.role === "pm");
@@ -168,7 +190,7 @@ export default function Agents() {
         <Button onClick={() => setEdit({ name: "", vendor: "claude_code", role: "developer", plan: "Pro", model: "claude-sonnet-5-5", runtime: "builtin" })} className="bg-sky-500 hover:bg-sky-400 text-white rounded-full" data-testid="hire-agent-btn"><Plus className="h-4 w-4 mr-1" />Hire agent</Button>
       </PageHeader>
       <OrgChart agents={agents} />
-      <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-4 stagger">{agents.map((a) => <AgentCard key={a.id} a={a} onEdit={setEdit} />)}</div>
+      <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-4 stagger">{agents.map((a) => <AgentCard key={a.id} a={a} onEdit={setEdit} scores={allScores?.[a.id]} />)}</div>
       <Dialog open={!!edit} onOpenChange={(o) => !o && setEdit(null)}>
         <DialogContent className="bg-[#10141D] border-white/10 text-slate-200 max-w-2xl">
           <DialogHeader><DialogTitle className="font-heading">{edit?.id ? `Edit ${edit.name}` : "Hire an agent"}</DialogTitle></DialogHeader>

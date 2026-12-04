@@ -1,4 +1,4 @@
-# AgentOS Dashboard — PRD
+﻿# AgentOS Dashboard — PRD
 
 ## Original problem statement
 AgentOS: a virtual AI software company where the owner manages coding agents (Claude Code, Codex, Cursor, Antigravity, …) as employees with roles. The app covers orchestration (by capability, availability, workload and quota), usage limits with cooldown and handoff, per-agent model config, SDLC and ADLC workflows, approvals, Slack-like chat, a Kanban board, analytics, Git, activity logs, real CLI integrations, and a premium dark UI.
@@ -138,13 +138,19 @@ Upgrade 2: native Hermes Agent, OpenClaw and other agents; agent collaboration; 
   - Members get 403 on: personal memory (`/api/memory`), the CEO, providers, CLI sign-ins, connectors, GitHub status, Brain sync, usage refresh, workspace reset, code home setup/reset, approval decisions and user management. Personal "About me" facts therefore stay owner-only.
   - Limits: a member's actions are not yet attributed to them in the activity log; there is a single member role; the CEO chat channel is hidden but channel messages are still listable by id.
   - Tests: `tests/test_users.py` (7); `test_auth.py` status assertions updated. 272 pass without a database.
+- DONE 2026-12-04: P2 batch
+  - **Score trends:** every peer-review verdict is stored (`evals`: author, reviewer, approved, first pass). `GET /api/scores?weeks=8` returns each agent's reviews, approvals, first-pass approvals and approval rate per week; each agent card shows 8 weekly bars. `engine.weekly_scores`; `tests/test_scores.py`. Counts start from this date (older reviews were never recorded).
+  - **Email for approvals that need the owner** (`notify.py`, standard library SMTP; off unless `NOTIFY_SMTP_HOST` and `NOTIFY_TO` are set): escalations, merge approvals, finished requirements and project proposals, one mail each, up to 3 tries, checked every 30 s from the scheduler loop. The mail carries the title, detail and a link to Approvals (`NOTIFY_APP_URL`). Settings are in README. `tests/test_notify.py`. Not verified against a real mail server.
+  - **Drag-and-drop Kanban:** already existed on the Board (cards move between columns through `PATCH /api/tasks/{id}`); the P2 note was stale and is removed.
+  - **Hermes, OpenClaw, OpenCode, Aider:** deliberately not added. The rule is a verified read-only mode, and none of the four is installed on this machine, so none could be checked. Leads from documentation only: OpenCode `permission` set to deny `edit` and `bash` in `opencode.json`; Aider `--dry-run` only simulates edits and does not prove it cannot write. Install each, check it with a planted write attempt, and then add it to `cli.py`.
 - NOTE 2026-12-04: Project snapshot (review at commit 765ac6a, merge of PR #5 "native-p2-quotas")
   - What it is: AgentOS / Agent Company, a dashboard that runs coding-agent subscriptions (Claude Code, Codex, Copilot CLI, Antigravity `agy`, Cursor) as a software company. Owner chats with a CEO; confirmed requirements go to a project manager, who assigns the team in rounds. FastAPI + Motor/MongoDB backend (`backend/`), CRA/craco + Tailwind + shadcn frontend (`frontend/`), one-step installer (`install.py`), optional remote access with password auth.
   - Map: `server.py` routes; `engine.py` scheduler/runs/review/quotas (the largest file, grown by ~190 lines in the last commit); `loop.py` requirement loop; `cli.py` CLI detection and read-only commands; `usage_probe.py` (new) provider usage reads; `memory.py`, `graph*.py`, `ext.py`, `storage.py`, `auth.py`, `connector_agent.py`. Knowledge graph in `graphify-out/` (2542 nodes, 49 communities, built 2026-11-29); refresh with `python scripts/update_graph.py`.
   - Latest commit: merges native agents phase 2 (7 commits, 20 files, +1076/-41): usage probing without spending a turn, per vendor/account/pool quotas, cooldown per pool, `useG1Credits: false` on Antigravity runs, Usage page with pool cards, new `test_pools.py` and `test_usage_probe.py` plus captured agy fixtures. Docs (README, design.md, guide.md) were updated with it.
   - Standing rules: agents stay read-only (no force/yolo flags); `kind: "personal"` facts go only to a local CEO; frontend uses `corepack yarn`; install backend from `requirements-local.txt`; staged projects must keep working; `test_*_api.py` need a throwaway database.
   - Open: unverified Antigravity app/CLI quota sharing and account detection; planned P1/P2 items below. Phase 3 of native agents (design: docs/superpowers/specs/2026-11-28-native-agents-design.md) is next.
-- P1: multi-user accounts (the single-owner login exists since 2026-11-28)
-- P1: let `cli` agents work in a real project folder with file edits behind owner approval (today they answer with text only)
-- P2: Hermes, OpenClaw, OpenCode, Aider as local `cli` runtimes once each has a verified read-only mode
-- P2: email notifications for escalations; agent evaluation scoring trends; drag-and-drop Kanban
+- OPEN: GitHub-source projects still use the Contents-API pull request flow, which is not tied to one commit (design part D: push the branch with git, then PR and merge by SHA)
+- OPEN: dedicated review worktree where the reviewer sees the real diff; native (non-`File:` block) agent execution; "Revert" after a merge (native agents phase 4 remainder)
+- OPEN: Hermes, OpenClaw, OpenCode, Aider as `cli` runtimes: each needs a verified read-only mode on a machine that has it installed
+- OPEN: member actions in the activity log; more than one member role
+- OPEN: the verification gaps listed under "Not verified" above (public-IP certificates, Tailscale, reboot with linger, non-root sudo, clean Windows machine, agy on Linux, real one-liners)

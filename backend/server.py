@@ -215,7 +215,7 @@ async def reset_workspace(body: ResetIn):
     if body.confirm != "RESET":
         raise HTTPException(400, "Type RESET to confirm")
     for c in ["workspace", "agents", "projects", "tasks", "channels", "messages", "approvals", "activity",
-              "usage_events", "connectors", "connector_jobs", "resources", "files", "commits", "providers", "cli_usage", "requirements"]:
+              "usage_events", "connectors", "connector_jobs", "resources", "files", "commits", "providers", "cli_usage", "requirements", "evals"]:
         await db[c].delete_many({})
     memory.invalidate()
     engine.running.clear()
@@ -363,6 +363,18 @@ async def overview():
 @api.get("/agents")
 async def list_agents():
     return await db.agents.find({}, P).sort("created_at", 1).to_list(200)
+
+
+@api.get("/scores")
+async def all_scores(weeks: int = Query(8, ge=2, le=26)):
+    """Each agent's review results by week (approval rate and first-pass approvals): the trend behind its score."""
+    since = (now() - timedelta(weeks=weeks)).isoformat()
+    events = await db.evals.find({"at": {"$gte": since}}, {"_id": 0}).to_list(20000)
+    by = {}
+    for e in events:
+        by.setdefault(e["agent_id"], []).append(e)
+    return {a["id"]: engine.weekly_scores(by.get(a["id"], []), weeks=weeks)
+            for a in await db.agents.find({}, {"_id": 0, "id": 1}).to_list(200)}
 
 
 @api.post("/agents")

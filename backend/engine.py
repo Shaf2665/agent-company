@@ -14,6 +14,7 @@ import cli
 import usage_probe
 import workspace
 import memory
+import notify
 
 log = logging.getLogger("agentos.engine")
 MAX_PARALLEL = 3
@@ -843,6 +844,26 @@ async def release(task_id, agent_id):
     await db.agents.update_one({"id": agent_id, "status": "working", "current_task_id": task_id}, {"$set": {"status": "idle", "current_task_id": None}})
 
 
+def weekly_scores(events, now=None, weeks=8):
+    """Review results by week, oldest first, for the last `weeks` weeks: [{week_start, reviews, approved, first_pass,
+    approval_rate}]. The rate is None for a week with no reviews. `events` carry `at` (ISO), `approved`, `first_pass`."""
+    now = now or datetime.now(timezone.utc)
+    start = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(weeks=weeks - 1)
+    rows = [{"week_start": (start + timedelta(weeks=i)).date().isoformat(), "reviews": 0, "approved": 0, "first_pass": 0} for i in range(weeks)]
+    for e in events:
+        try:
+            idx = int((parse(e["at"]) - start).total_seconds() // (7 * 86400))
+        except (KeyError, ValueError, TypeError):
+            continue
+        if 0 <= idx < weeks:
+            rows[idx]["reviews"] += 1
+            rows[idx]["approved"] += 1 if e.get("approved") else 0
+            rows[idx]["first_pass"] += 1 if e.get("first_pass") else 0
+    for r in rows:
+        r["approval_rate"] = round(100 * r["approved"] / r["reviews"]) if r["reviews"] else None
+    return rows
+
+
 async def finalize(task_id, agent_id, mode, out):
     task = await db.tasks.find_one({"id": task_id}, {"_id": 0})
     agent = await db.agents.find_one({"id": agent_id}, {"_id": 0})
@@ -918,6 +939,10 @@ async def finalize(task_id, agent_id, mode, out):
         author = await db.agents.find_one({"id": task.get("author_id")}, {"_id": 0, "name": 1, "id": 1}) or {}
         note = {"at": iso(), "kind": "review", "by": agent["name"], "text": out[:1500]}
         await db.agents.update_one({"id": agent_id}, {"$inc": {"stats.reviews": 1}})
+        if task.get("author_id"):  # one record per verdict: the data behind the agents' score trends
+            await db.evals.insert_one({"id": uid(), "agent_id": task["author_id"], "reviewer_id": agent_id, "task_id": task_id,
+                                       "project_id": pid, "verdict": v, "approved": v == "approve",
+                                       "first_pass": v == "approve" and not task.get("review_rounds", 0), "at": iso()})
         if approve:
             status = "done"
             await db.tasks.update_one({"id": task_id}, {"$set": {"status": "done", "reviewer_id": agent_id, "completed_at": iso(),
@@ -1346,9 +1371,16 @@ async def recover():
 
 async def loop():
     await recover()
+    last_mail = 0
     while True:
         try:
             await tick()
         except Exception:
             log.exception("tick failed")
+        if time.time() - last_mail > 30:
+            last_mail = time.time()
+            try:
+                await notify.notify_pending(db)
+            except Exception:
+                log.exception("notifications failed")
         await asyncio.sleep(5)
