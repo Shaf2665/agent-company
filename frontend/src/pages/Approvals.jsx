@@ -18,13 +18,20 @@ function ApprovalCard({ ap, projects, reload }) {
   const [I, label, col] = TYPE[ap.type] || TYPE.stage_gate;
   const [busy, setBusy] = useState(false);
   const merge = ap.type === "merge";
+  const branchMerge = merge && !!ap.head_sha;  // a branch in the project's own repository, tied to one commit
+  const [diff, setDiff] = useState(null);
+  const [confirmed, setConfirmed] = useState(false);
+  const showDiff = async () => {
+    if (diff) { setDiff(null); return; }
+    try { setDiff((await api.get(`/tasks/${ap.task_id}/diff`)).data); } catch (e) { toast.error(e.response?.data?.detail || "Could not load the diff"); }
+  };
   const decide = async (decision) => {
     setBusy(true);
     try {
-      await api.post(`/approvals/${ap.id}/decide`, { decision, note });
-      toast.success(merge ? (decision === "approve" ? `PR #${ap.pr_number} merged` : `PR #${ap.pr_number} closed`) : "Decision sent to the team");
+      await api.post(`/approvals/${ap.id}/decide`, { decision, note, confirm_flags: confirmed });
+      toast.success(branchMerge ? (decision === "approve" ? `Merged into ${ap.base_branch}` : "Merge declined") : merge ? (decision === "approve" ? `PR #${ap.pr_number} merged` : `PR #${ap.pr_number} closed`) : "Decision sent to the team");
       reload();
-    } catch (e) { toast.error(e.response?.data?.detail || "Something went wrong"); }
+    } catch (e) { toast.error(e.response?.data?.detail || "Something went wrong"); reload(); }
     setBusy(false);
   };
   return (
@@ -34,13 +41,24 @@ function ApprovalCard({ ap, projects, reload }) {
       <div className="font-heading text-lg text-slate-100 mt-3">{ap.title}</div>
       {ap.requested_by && byId[ap.requested_by] && <div className="text-xs text-slate-500 mt-1">Raised by {byId[ap.requested_by].name}</div>}
       <p className="text-sm text-slate-300 mt-2 prose-out">{ap.detail}</p>
+      {branchMerge && (
+        <div className="mt-3" data-testid={`approval-branch-${ap.id}`}>
+          <div className="text-xs text-slate-400 font-mono">{ap.branch} → {ap.base_branch} · commit {ap.head_sha.slice(0, 8)}</div>
+          {(ap.files || []).slice(0, 12).map((f) => <div key={f.path} className="text-xs font-mono text-slate-300">{f.path} <span className="text-emerald-400">+{f.added}</span> <span className="text-rose-400">-{f.deleted}</span></div>)}
+          <button onClick={showDiff} className="text-xs text-violet-300 hover:underline mt-2" data-testid={`approval-diff-${ap.id}`}>{diff ? "Hide changes" : "Show changes"}</button>
+          {diff && <pre className="mt-2 max-h-80 overflow-auto rounded bg-black/40 p-3 text-[11px] leading-snug text-slate-300">{diff.diff || "No changes"}</pre>}
+          {ap.status === "pending" && ap.guard_flags?.length > 0 && (
+            <label className="flex items-center gap-2 mt-3 text-xs text-rose-300"><input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} data-testid={`approval-confirm-${ap.id}`} />I looked at the protected files: {ap.guard_flags.join(", ")}</label>
+          )}
+        </div>
+      )}
       {ap.pr_url && <a href={ap.pr_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-sm text-violet-300 hover:underline mt-3" data-testid={`approval-pr-link-${ap.id}`}><ExternalLink className="h-3.5 w-3.5" />Review changes on GitHub</a>}
       {ap.status === "pending" ? (
         <>
           <Textarea rows={2} placeholder={ap.type === "escalation" ? "Your answer for the agent" : merge ? "Optional — if you close it, the agent reworks it with this feedback" : "Optional feedback"} value={note} onChange={(e) => setNote(e.target.value)} className="mt-4 bg-white/[0.03] border-white/10 text-sm" data-testid={`approval-note-${ap.id}`} />
           <div className="flex gap-2 mt-3">
-            <Button disabled={busy} onClick={() => decide("approve")} className="bg-emerald-500 hover:bg-emerald-400 text-white" data-testid={`approval-approve-${ap.id}`}>{merge ? <GitPullRequest className="h-4 w-4 mr-1" /> : <Check className="h-4 w-4 mr-1" />}{busy ? "Working…" : ap.type === "escalation" ? "Approve & answer" : merge ? "Approve & merge" : "Approve"}</Button>
-            <Button disabled={busy} variant="ghost" onClick={() => decide("reject")} data-testid={`approval-reject-${ap.id}`}><X className="h-4 w-4 mr-1" />{ap.type === "escalation" || ap.type === "project_proposal" ? "Decline" : merge ? "Close PR" : "Request changes"}</Button>
+            <Button disabled={busy || (branchMerge && ap.guard_flags?.length > 0 && !confirmed)} className="bg-emerald-500 hover:bg-emerald-400 text-white" data-testid={`approval-approve-${ap.id}`}>{merge ? <GitPullRequest className="h-4 w-4 mr-1" /> : <Check className="h-4 w-4 mr-1" />}{busy ? "Working…" : ap.type === "escalation" ? "Approve & answer" : merge ? "Approve & merge" : "Approve"}</Button>
+            <Button disabled={busy} variant="ghost" onClick={() => decide("reject")} data-testid={`approval-reject-${ap.id}`}><X className="h-4 w-4 mr-1" />{ap.type === "escalation" || ap.type === "project_proposal" ? "Decline" : merge ? (branchMerge ? "Decline" : "Close PR") : "Request changes"}</Button>
           </div>
         </>
       ) : <div className={`mt-3 text-xs ${ap.status === "approved" ? "text-emerald-400" : "text-rose-400"}`}>{ap.status}{ap.note ? ` — ${ap.note}` : ""}</div>}

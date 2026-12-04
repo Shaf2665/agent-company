@@ -116,8 +116,12 @@ function GateCard({ ap, reload }) {
       <div className="font-heading text-slate-100 mt-2">{ap.title}</div>
       <p className="text-sm text-slate-400 mt-1">{ap.detail}</p>
       {ap.pr_url && <a href={ap.pr_url} target="_blank" rel="noreferrer" className="text-xs text-violet-300 hover:underline">View PR #{ap.pr_number} on GitHub</a>}
+      {merge && ap.head_sha ? (
+        <Link to="/approvals" className="inline-block mt-3 text-sm text-violet-300 hover:underline" data-testid="gate-review-branch">Review the changes and merge on the Approvals page</Link>
+      ) : (<>
       <Textarea rows={2} placeholder="Optional feedback" value={note} onChange={(e) => setNote(e.target.value)} className="mt-3 bg-white/[0.03] border-white/10 text-sm" data-testid="gate-note" />
       <div className="flex gap-2 mt-3"><Button onClick={() => decide("approve")} className="bg-emerald-500 hover:bg-emerald-400 text-white" data-testid="gate-approve"><Check className="h-4 w-4 mr-1" />{merge ? "Approve & merge" : "Approve"}</Button><Button variant="ghost" onClick={() => decide("reject")} data-testid="gate-reject"><X className="h-4 w-4 mr-1" />{merge ? "Close PR" : "Request changes"}</Button></div>
+      </>)}
     </Card>
   );
 }

@@ -346,6 +346,90 @@ def remove_worktree(pid, tid):
                 pass
 
 
+# ---------- review and merge: the owner approves one exact commit ----------
+class MergeConflict(WorkspaceError):
+    pass
+
+
+def branch_head(pid, branch):
+    """The commit a task's branch points at now, or None."""
+    try:
+        return _git(["rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}"], cwd=repo_path(pid))
+    except WorkspaceError:
+        return None
+
+
+def base_head(pid, base):
+    return _git(["rev-parse", "--verify", f"refs/heads/{base}^{{commit}}"], cwd=repo_path(pid))
+
+
+def branch_diff(pid, branch, base, limit=80000):
+    """(diffstat, unified diff text cut at `limit`) of everything the branch changes against its base."""
+    repo = repo_path(pid)
+    stat = []
+    for line in _git(["-c", "core.quotePath=false", "diff", "--numstat", f"{base}...{branch}"], cwd=repo).splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            stat.append({"path": parts[2], "added": int(parts[0]) if parts[0].isdigit() else 0,
+                         "deleted": int(parts[1]) if parts[1].isdigit() else 0})
+    text = _git(["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", f"{base}...{branch}"], cwd=repo)
+    return stat, (text[:limit] + "\n… (diff cut)" if len(text) > limit else text)
+
+
+def sync_base(wt, base):
+    """Merges the base branch into the task's branch inside its worktree, so the owner reviews what will really land.
+    Raises MergeConflict (after aborting) when the two cannot be joined."""
+    args = _wt(wt)
+    try:
+        _git([*args, "merge-base", "--is-ancestor", base, "HEAD"], cwd=wt)
+        return _git([*args, "rev-parse", "HEAD"], cwd=wt)  # already contains the base
+    except WorkspaceError:
+        pass
+    try:
+        _git([*args, *_identity("AgentOS"), "merge", "--no-edit", "--no-verify", base], cwd=wt)
+    except WorkspaceError as e:
+        try:
+            _git([*args, "merge", "--abort"], cwd=wt)
+        except WorkspaceError:
+            pass
+        raise MergeConflict(str(e)) from None
+    return _git([*args, "rev-parse", "HEAD"], cwd=wt)
+
+
+def merge_branch(pid, branch, sha, base, source, origin=None, message="AgentOS change"):
+    """Merges exactly commit `sha` of `branch` into the base branch of the project's repository. Refuses when the branch
+    moved since the owner reviewed it. For a folder on this machine the branch is also pushed there, and its base
+    branch is fast-forwarded only if that working copy is clean and on the base. Returns (merge sha, note)."""
+    repo = repo_path(pid)
+    with _lock(pid):
+        if branch_head(pid, branch) != sha:
+            raise WorkspaceError("The branch changed after it was reviewed")
+        if _current_branch(repo) != base:
+            _git(["checkout", base], cwd=repo)
+        try:
+            _git([*_identity("AgentOS"), "merge", "--no-ff", "--no-verify", "-m", message, sha], cwd=repo)
+        except WorkspaceError as e:
+            try:
+                _git(["merge", "--abort"], cwd=repo)
+            except WorkspaceError:
+                pass
+            raise MergeConflict(str(e)) from None
+        merged = _git(["rev-parse", "HEAD"], cwd=repo)
+        note = "Merged into the project's repository."
+        if source == "local" and origin and os.path.isdir(origin):
+            try:
+                _git(["push", "--", origin, f"{sha}:refs/heads/{branch}"], cwd=repo)
+                clean = not _git(["status", "--porcelain"], cwd=origin)
+                if clean and _current_branch(origin) == base:
+                    _git(["merge", "--ff-only", "--no-verify", branch], cwd=origin)
+                    note = f"Merged, and {base} in your folder was fast-forwarded."
+                else:
+                    note = f"Merged. Your folder was not changed (it has local changes or is not on {base}); the work is on its branch {branch}."
+            except WorkspaceError as e:
+                note = f"Merged in AgentOS's copy; it could not be pushed to your folder: {str(e)[:200]}"
+        return merged, note
+
+
 def run_env(extra=None):
     """The environment a coding-agent CLI gets: what it needs to start and find its own login, nothing of AgentOS's."""
     env = {k: v for k, v in os.environ.items() if k.upper() in ENV_KEEP or k.upper().startswith(ENV_KEEP_PREFIXES)}

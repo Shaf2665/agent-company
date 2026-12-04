@@ -27,6 +27,7 @@ import cli  # noqa: E402
 import memory  # noqa: E402
 import loop  # noqa: E402
 import github  # noqa: E402
+import workspace  # noqa: E402
 import storage as store  # noqa: E402
 from engine import iso, uid, now, parse, activity, post_message, project_channel  # noqa: E402
 from catalog import MODELS, VENDORS, ROLES, SDLC, ADLC, CLI_DEFAULT_MODELS, stages_for  # noqa: E402
@@ -162,6 +163,7 @@ class ChannelIn(BaseModel):
 class DecideIn(BaseModel):
     decision: str
     note: str = ""
+    confirm_flags: bool = False
 
 
 class ConnectorIn(BaseModel):
@@ -608,6 +610,23 @@ async def reset_project_code(pid: str):
     return {"ok": True}
 
 
+@api.get("/tasks/{tid}/diff")
+async def task_diff(tid: str):
+    """What the task's branch changes against its base: per-file counts and the diff text."""
+    t = await db.tasks.find_one({"id": tid}, P)
+    if not t:
+        raise HTTPException(404, "Task not found")
+    p = await db.projects.find_one({"id": t["project_id"]}, {"_id": 0, "code": 1}) or {}
+    base = (p.get("code") or {}).get("base_branch")
+    if not t.get("branch") or not base:
+        raise HTTPException(404, "This task has no branch")
+    try:
+        files, text = await asyncio.to_thread(workspace.branch_diff, t["project_id"], t["branch"], base)
+    except workspace.WorkspaceError as e:
+        raise HTTPException(409, str(e)[:250])
+    return {"branch": t["branch"], "base": base, "files": files, "diff": text, "head": await asyncio.to_thread(workspace.branch_head, t["project_id"], t["branch"])}
+
+
 @api.post("/tasks/{tid}/undo")
 async def undo_task(tid: str):
     """Drops the task's last run from its branch."""
@@ -934,6 +953,31 @@ async def decide(apid: str, body: DecideIn):
     approved = body.decision == "approve"
     if ap["type"] == "requirement_done" and not approved and not body.note.strip():
         raise HTTPException(400, "Say what should change, so the project manager knows what to plan")
+    if ap["type"] == "merge" and ap.get("head_sha"):  # a branch in the project's own repository, tied to one commit
+        task = await db.tasks.find_one({"id": ap["task_id"]}, P) or {}
+        if approved:
+            if ap.get("guard_flags") and not body.confirm_flags:
+                raise HTTPException(400, "This change touches protected files (" + ", ".join(ap["guard_flags"][:5]) + "). Look at them and confirm.")
+            ok, note = await engine.merge_approved(ap)
+            if not ok:
+                raise HTTPException(409, note)
+            await db.approvals.update_one({"id": apid}, {"$set": {"status": "approved", "note": note, "decided_at": iso()}})
+            await post_message(await project_channel(ap["project_id"]), "system", None, f"Merged into {ap['base_branch']}. {note}")
+            await activity("decision", f"Owner merged: {ap['title']}", None, ap["project_id"])
+            return {"ok": True, "note": note}
+        await db.tasks.update_one({"id": ap["task_id"]}, {"$set": {"merge_state": "declined"},
+                                  "$push": {"checkpoints": {"at": iso(), "kind": "owner", "by": "Owner", "text": f"Declined the merge. {body.note}".strip()}}})
+        if body.note and task.get("requirement_id"):
+            why = f"The merge of \"{task.get('title', '')}\" was declined: {body.note}"
+            if not await loop.request_changes(task["requirement_id"], why):
+                again = await loop.create_requirement(ap["project_id"], f"Rework: {task.get('title', '')[:120]}", why)
+                await loop.confirm(again["id"])
+        elif body.note:
+            await engine.create_task(ap["project_id"], task.get("stage_key", "development"), f"Rework after declined merge: {task.get('title', '')[:100]}",
+                                     f"The owner declined merging branch {ap['branch']}. Feedback: {body.note}", task.get("role", "developer"), 3, "owner")
+        await db.approvals.update_one({"id": apid}, {"$set": {"status": "rejected", "note": body.note, "decided_at": iso()}})
+        await activity("decision", f"Owner declined: {ap['title']}", None, ap["project_id"])
+        return {"ok": True}
     if ap["type"] == "merge":
         task = await db.tasks.find_one({"id": ap["task_id"]}, P) or {}
         proj = await db.projects.find_one({"id": ap["project_id"]}, {"_id": 0, "repo_url": 1}) or {}
@@ -990,6 +1034,31 @@ async def decide(apid: str, body: DecideIn):
                                                           "$push": {"checkpoints": {"at": iso(), "kind": "owner", "by": "Owner",
                                                                                     "text": f"Owner decision ({'approved' if approved else 'declined'}): {body.note or 'no extra notes'}. Do not escalate again; proceed."}}})
     await post_message(ch, "user", "owner", f"{'Approved' if approved else 'Declined'}: {ap['title']}" + (f" — {body.note}" if body.note else ""))
+    if ap["type"] == "merge" and ap.get("head_sha"):  # a branch in the project's own repository, tied to one commit
+        task = await db.tasks.find_one({"id": ap["task_id"]}, P) or {}
+        if approved:
+            if ap.get("guard_flags") and not body.confirm_flags:
+                raise HTTPException(400, "This change touches protected files (" + ", ".join(ap["guard_flags"][:5]) + "). Look at them and confirm.")
+            ok, note = await engine.merge_approved(ap)
+            if not ok:
+                raise HTTPException(409, note)
+            await db.approvals.update_one({"id": apid}, {"$set": {"status": "approved", "note": note, "decided_at": iso()}})
+            await post_message(await project_channel(ap["project_id"]), "system", None, f"Merged into {ap['base_branch']}. {note}")
+            await activity("decision", f"Owner merged: {ap['title']}", None, ap["project_id"])
+            return {"ok": True, "note": note}
+        await db.tasks.update_one({"id": ap["task_id"]}, {"$set": {"merge_state": "declined"},
+                                  "$push": {"checkpoints": {"at": iso(), "kind": "owner", "by": "Owner", "text": f"Declined the merge. {body.note}".strip()}}})
+        if body.note and task.get("requirement_id"):
+            why = f"The merge of \"{task.get('title', '')}\" was declined: {body.note}"
+            if not await loop.request_changes(task["requirement_id"], why):
+                again = await loop.create_requirement(ap["project_id"], f"Rework: {task.get('title', '')[:120]}", why)
+                await loop.confirm(again["id"])
+        elif body.note:
+            await engine.create_task(ap["project_id"], task.get("stage_key", "development"), f"Rework after declined merge: {task.get('title', '')[:100]}",
+                                     f"The owner declined merging branch {ap['branch']}. Feedback: {body.note}", task.get("role", "developer"), 3, "owner")
+        await db.approvals.update_one({"id": apid}, {"$set": {"status": "rejected", "note": body.note, "decided_at": iso()}})
+        await activity("decision", f"Owner declined: {ap['title']}", None, ap["project_id"])
+        return {"ok": True}
     if ap["type"] == "merge":
         await post_message(ch, "system", None, f"PR #{ap['pr_number']} {'merged into the default branch' if approved else 'closed'}.")
     await activity("decision", f"Owner {'merged' if approved and ap['type'] == 'merge' else 'approved' if approved else 'declined'}: {ap['title']}", None, ap["project_id"])

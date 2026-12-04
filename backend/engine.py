@@ -877,7 +877,6 @@ async def finalize(task_id, agent_id, mode, out):
             await db.tasks.update_one({"id": task_id}, {"$push": {"checkpoints": {
                 "at": iso(), "kind": "review", "by": "Orchestrator",
                 "text": f"Completed without peer review: {agent['name']} is the only agent. Hire a second agent to turn peer review back on."}}})
-            asyncio.create_task(open_pr(task_id, auto=True))
         await collaborate(task, agent, out, ch)
         try:
             safe = re.sub(r"[^a-z0-9]+", "-", task["title"].lower()).strip("-")[:60] or "deliverable"
@@ -891,6 +890,8 @@ async def finalize(task_id, agent_id, mode, out):
         except Exception:
             log.exception("deliverable save failed")
         await commit_task_work(task, agent, out)
+        if solo and task["role"] in REVIEWED_ROLES:  # after the work is on its branch, so the merge approval sees it
+            asyncio.create_task(open_pr(task_id, auto=True))
         tail = " Sending to peer review." if needs_review else ""
         await post_message(ch, "agent", agent_id, f"Finished **{task['title']}**.{tail}\n\n{out[:500]}{'…' if len(out) > 500 else ''}", {"task_id": task_id})
         await activity("complete", f"{agent['name']} completed \"{task['title']}\"", agent_id, pid)
@@ -945,9 +946,93 @@ def pr_files(output, fallback_path):
     return {k: v for k, v in files.items() if k not in protected}, protected
 
 
+async def merge_approved(ap):
+    """Carries out an approved branch merge. Returns (ok, note). If the branch moved since the review, nothing is merged,
+    the approval is marked superseded and a fresh one is opened for the new commit."""
+    task = await db.tasks.find_one({"id": ap["task_id"]}, {"_id": 0}) or {}
+    p = await db.projects.find_one({"id": ap["project_id"]}, {"_id": 0, "docs": 0}) or {}
+    code = p.get("code") or {}
+    pid, branch, base = p["id"], ap["branch"], ap["base_branch"]
+    try:
+        merged, note = await asyncio.to_thread(workspace.merge_branch, pid, branch, ap["head_sha"], base, code.get("source"),
+                                               code.get("origin"), f"AgentOS: {task.get('title', 'change')[:80]}")
+    except workspace.MergeConflict:
+        await db.approvals.update_one({"id": ap["id"]}, {"$set": {"status": "superseded", "decided_at": iso()}})
+        await request_merge(ap["task_id"])
+        return False, "The base branch changed and no longer merges cleanly. The author was asked to resolve it."
+    except workspace.WorkspaceError as e:
+        if "changed after it was reviewed" in str(e):
+            await db.approvals.update_one({"id": ap["id"]}, {"$set": {"status": "superseded", "decided_at": iso()}})
+            await db.tasks.update_one({"id": ap["task_id"]}, {"$set": {"merge_state": None}, "$push": {"checkpoints": {
+                "at": iso(), "kind": "git", "by": "Orchestrator", "text": "The branch changed after it was reviewed, so the approval was dropped."}}})
+            await request_merge(ap["task_id"])
+            return False, "The branch changed after it was reviewed. A new approval was opened for the new commit."
+        return False, str(e)[:250]
+    await db.tasks.update_one({"id": ap["task_id"]}, {"$set": {"merge_state": "merged", "merge_sha": merged, "pr_state": "merged"},
+                                                      "$unset": {"worktree": ""},
+                                                      "$push": {"checkpoints": {"at": iso(), "kind": "git", "by": "Owner", "text": note}}})
+    await asyncio.to_thread(workspace.remove_worktree, pid, ap["task_id"])
+    await activity("git", f"Merged \"{task.get('title', '')}\" into {base}. {note}", None, pid)
+    return True, note
+
+
+async def request_merge(task_id):
+    """Opens the owner's merge approval for a task's branch in the project's own repository. The approval records the
+    exact reviewed commit; if the branch moves afterwards it no longer applies. The base is merged into the branch first,
+    so a conflict goes back to the author instead of to the owner. Returns the approval id, or None."""
+    task = await db.tasks.find_one({"id": task_id}, {"_id": 0})
+    p = await db.projects.find_one({"id": task["project_id"]}, {"_id": 0, "docs": 0})
+    code = p.get("code") or {}
+    pid, branch, base = p["id"], task.get("branch"), code.get("base_branch")
+    if not (code.get("ready") and branch and task.get("git_checkpoints")):
+        return None
+    author = await db.agents.find_one({"id": task.get("author_id")}, {"_id": 0}) or {"name": "agent"}
+    reviewer = await db.agents.find_one({"id": task.get("reviewer_id")}, {"_id": 0, "name": 1}) or {}
+
+    def work():
+        wt = workspace.ensure_worktree(pid, task_id, branch, base)
+        head = workspace.sync_base(wt, base)
+        stat, _ = workspace.branch_diff(pid, branch, base)
+        return head, workspace.base_head(pid, base), stat
+    try:
+        head, base_sha, stat = await asyncio.to_thread(work)
+    except workspace.MergeConflict:
+        await db.tasks.update_one({"id": task_id}, {"$push": {"checkpoints": {"at": iso(), "kind": "git", "by": "Orchestrator",
+                                  "text": f"The branch conflicts with {base}. A task to resolve the conflicts was created."}}})
+        await create_task(pid, task.get("stage_key", "development"), f"Resolve conflicts: {task['title'][:90]}",
+                          f"Branch `{branch}` no longer merges cleanly into `{base}`. Redo the change on top of the current {base}.",
+                          task.get("role", "developer"), 3, "orchestrator")
+        return None
+    except Exception as e:
+        await db.tasks.update_one({"id": task_id}, {"$push": {"checkpoints": {"at": iso(), "kind": "git", "by": "Orchestrator",
+                                  "text": f"Could not prepare the merge: {str(e)[:300]}"}}})
+        return None
+    await db.approvals.update_many({"type": "merge", "task_id": task_id, "status": "pending"},
+                                   {"$set": {"status": "superseded", "decided_at": iso()}})
+    flags = task.get("guard_flags") or []
+    apid = uid()
+    await db.approvals.insert_one({
+        "id": apid, "type": "merge", "project_id": pid, "task_id": task_id,
+        "title": f"Merge {branch.split('/')[-1][:50]} into {base}: {task['title'][:70]}",
+        "detail": (f"{author['name']} finished this on branch `{branch}`"
+                   + (f" and {reviewer['name']} approved it" if reviewer.get("name") else "")
+                   + f". {len(stat)} file(s) changed (+{sum(s['added'] for s in stat)} / -{sum(s['deleted'] for s in stat)}). "
+                   f"Approving merges exactly commit {head[:8]}; if the branch changes first, this approval stops applying."
+                   + (f" Protected files changed: {', '.join(flags[:6])}. You must confirm you looked at them." if flags else "")),
+        "branch": branch, "head_sha": head, "base_sha": base_sha, "base_branch": base, "files": stat, "guard_flags": flags,
+        "requested_by": task.get("author_id"), "status": "pending", "created_at": iso()})
+    await db.tasks.update_one({"id": task_id}, {"$set": {"merge_state": "pending", "merge_head": head}})
+    ch = await project_channel(pid)
+    await post_message(ch, "agent", task.get("author_id"), f"**{task['title']}** is ready on branch `{branch}`. Waiting for your merge approval.")
+    await activity("git", f"Merge approval opened for \"{task['title']}\" ({branch})", task.get("author_id"), pid)
+    return apid
+
+
 async def open_pr(task_id, auto=False):
     task = await db.tasks.find_one({"id": task_id}, {"_id": 0})
     p = await db.projects.find_one({"id": task["project_id"]}, {"_id": 0, "docs": 0})
+    if (p.get("code") or {}).get("ready") and (p["code"].get("source") in ("local", "new")) and task.get("branch"):
+        return await request_merge(task_id)
     if auto and (p.get("auto_pr") is False or not github.token() or not github.parse_repo(p.get("repo_url"))):
         return None
     author = await db.agents.find_one({"id": task.get("author_id")}, {"_id": 0}) or {"name": "agent"}
